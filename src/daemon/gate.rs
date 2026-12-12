@@ -14,7 +14,7 @@
 //! |---|---|---|
 //! | `GET /ravel/health`, `/ravel/stores`, `/ravel/whoami` | open | open (`/ravel/stores` leaves out folders for a caller who does not own them) |
 //! | every read of a soul | open; a token that is sent must be good | the soul itself or the machine owner; a service also needs `ravel:read` |
-//! | `POST /ravel/{org}/{store}/sync`, `/import`, `/topology` | open without a token; a token must be the soul's or the owner's | the soul itself or the machine owner; a service also needs `ravel:write` |
+//! | `POST /ravel/{org}/{store}/sync`, `/import`, `/topology`, and any other method under a store but `query` and `sparql` | open without a token; a token must be the soul's or the owner's | the soul itself or the machine owner; a service also needs `ravel:write` |
 //! | `POST /ravel/sync`, `POST /ravel/shutdown` | open without a token; a token must be the owner's own | the machine owner's own token |
 //!
 //! Every graph ravel keeps is private to its soul, so a read is all of a
@@ -51,8 +51,38 @@ pub enum Needs<'a> {
     MachineOwner,
 }
 
-/// The one table of routes. A path under a store that is not listed here is
-/// a read of that store.
+/// The path as the router's handlers see it: each segment percent-decoded,
+/// the way axum's `Path` extractor decodes it. The router matches the raw
+/// path but hands handlers decoded names, so the gate must name the store
+/// the handler will serve, not the spelling in the request. A segment that
+/// decodes to a `/` or to bytes that are not UTF-8 is refused: no store is
+/// named that way, and splitting it would name a different one.
+pub fn decoded_path(raw: &str) -> Result<String, Refusal> {
+    let mut out = Vec::new();
+    for seg in raw.split('/') {
+        let d = percent_encoding::percent_decode_str(seg)
+            .decode_utf8()
+            .map_err(|_| bad_path(raw))?;
+        if d.contains('/') {
+            return Err(bad_path(raw));
+        }
+        out.push(d.into_owned());
+    }
+    Ok(out.join("/"))
+}
+
+fn bad_path(raw: &str) -> Refusal {
+    Refusal {
+        status: 400,
+        reason: format!("{raw} has a segment that is not a plain name"),
+        www_authenticate: None,
+    }
+}
+
+/// The one table of routes, read on a decoded path. Under a store, a GET
+/// that is not listed is a read of that store and any other method that is
+/// not listed is a write, so a route added later is never more open than
+/// its method suggests.
 pub fn needs<'a>(method: &Method, path: &'a str) -> Needs<'a> {
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     match (method, parts.as_slice()) {
@@ -66,7 +96,11 @@ pub fn needs<'a>(method: &Method, path: &'a str) -> Needs<'a> {
         (&Method::POST, ["ravel", org, store, "sync"])
         | (&Method::POST, ["ravel", org, store, "import"])
         | (&Method::POST, ["ravel", org, store, "topology"]) => Needs::WriteSoul(org, store),
-        (_, ["ravel", org, store, _, ..]) => Needs::ReadSoul(org, store),
+        // POST bodies that only ask questions.
+        (&Method::POST, ["ravel", org, store, "query"])
+        | (&Method::POST, ["ravel", org, store, "sparql"]) => Needs::ReadSoul(org, store),
+        (&Method::GET | &Method::HEAD, ["ravel", org, store, ..]) => Needs::ReadSoul(org, store),
+        (_, ["ravel", org, store, ..]) => Needs::WriteSoul(org, store),
         _ => Needs::Read,
     }
 }
@@ -154,7 +188,11 @@ pub(crate) fn now() -> u64 {
 
 /// The layer every route sits behind.
 pub async fn check(State(d): State<Arc<Daemon>>, req: Request, next: Next) -> Response {
-    let needs = needs(req.method(), req.uri().path());
+    let path = match decoded_path(req.uri().path()) {
+        Ok(p) => p,
+        Err(r) => return respond(r),
+    };
+    let needs = needs(req.method(), &path);
     if needs == Needs::Nothing {
         return next.run(req).await;
     }
@@ -312,6 +350,48 @@ mod tests {
         );
         // GET on a write path is not a write.
         assert_eq!(needs(&Method::GET, "/ravel/shutdown"), Needs::Read);
+        // A method other than GET that is not listed is a write of its store.
+        assert_eq!(
+            needs(&Method::POST, "/ravel/orchard/juniper/anything-new"),
+            WRITE_ME
+        );
+        assert_eq!(
+            needs(&Method::DELETE, "/ravel/orchard/juniper/memory"),
+            WRITE_ME
+        );
+        assert_eq!(
+            needs(&Method::POST, "/ravel/orchard/juniper/query"),
+            READ_ME
+        );
+        assert_eq!(
+            needs(&Method::POST, "/ravel/orchard/juniper/sparql"),
+            READ_ME
+        );
+        // The store root names its store too.
+        assert_eq!(needs(&Method::GET, "/ravel/orchard/juniper"), READ_ME);
+        assert_eq!(needs(&Method::GET, "/ravel/orchard/juniper/"), READ_ME);
+    }
+
+    #[test]
+    fn an_encoded_name_is_the_store_the_handler_will_serve() {
+        let p = decoded_path("/ravel/orchard/junip%65r/memory").unwrap();
+        assert_eq!(needs(&Method::GET, &p), READ_ME);
+        let p = decoded_path("/ravel/%6Frchard/juniper/sync").unwrap();
+        assert_eq!(needs(&Method::POST, &p), WRITE_ME);
+        // A name that would split into two segments, or is not UTF-8, is refused.
+        assert_eq!(
+            decoded_path("/ravel/orchard%2Fx/juniper/memory")
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(
+            decoded_path("/ravel/orchard/%FF/memory")
+                .unwrap_err()
+                .status,
+            400
+        );
+        assert_eq!(decoded_path("/ravel/health").unwrap(), "/ravel/health");
     }
 
     #[test]
