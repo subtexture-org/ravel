@@ -1,0 +1,53 @@
+[package]
+name = "ravel"
+version = "0.21.2"
+edition = "2021"
+description = "Transcript-graph engine: a transcript becomes a graph of meaning. git-lex / Pool sibling."
+license = "Apache-2.0"
+repository = "https://github.com/subtexture-org/ravel"
+
+[lib]
+name = "ravel"
+path = "src/lib.rs"
+
+# raveld — the daemon. One per machine; the only process that writes a soul's
+# transcript store. Mirrors and ingests every registered soul on its own
+# schedule. There are no hooks (per goodlux).
+[[bin]]
+name = "raveld"
+path = "src/bin/raveld.rs"
+
+# ravel — the command line. A thin client of raveld; starts it when it is not
+# running. Never opens a store itself.
+[[bin]]
+name = "ravel"
+path = "src/bin/ravel.rs"
+
+[dependencies]
+# Same store as Pool — rdf-12 for triple terms (squad standard, not RDF-star).
+oxigraph = { version = "0.5.6", features = ["rdf-12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+anyhow = "1"
+# Deterministic annotation IRIs (idempotent reimport — the w4r3z discipline).
+sha2 = "0.10"
+# The daemon's HTTP surface and its clock; the same crates pan uses.
+axum = "0.8"
+percent-encoding = "2.3"
+libc = "0.2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
+serde_yaml = "0.9"
+toml = "0.8"
+# Outside queries are prepared by the stack's shared crate (m4xx's) before
+# the store sees them: ontology rewriting now, short addresses at the cutover.
+calamus = { git = "https://github.com/subtexture-org/calamus", tag = "v0.2.0", features = ["turtle"] }
+# Who is asking, and whether they may: the stack's shared crate (tr1pl3x's).
+tessera = { git = "https://github.com/subtexture-org/tessera", tag = "v0.2.0" }
+# The parsed-query type calamus and oxigraph share; oxigraph picks the 0.4.x.
+spargebra = { version = "0.4.6", features = ["sparql-12"] }
+# The spectral-spo extractor: patterns for finding mentions, and the
+# eigenvalues of a conversation's relation graph.
+regex = "1"
+nalgebra = { version = "0.33", default-features = false, features = ["std"] }
