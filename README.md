@@ -62,7 +62,7 @@ Commands default to the soul repository you are currently in. To query or inspec
 ```sh
 # 1. Any command starts the daemon if it is not running, then answers.
 ravel
-# raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.20.3, 2 passes, on http://127.0.0.1:7881
+# raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.2, 2 passes, on http://127.0.0.1:7881
 #   memory: written by claude-code (claude-haiku-5-5) on the subscription, every 10 min
 #   my-squad/ada  /home/me/souls/ada
 #       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s)
@@ -266,6 +266,15 @@ writer = "claude-code"
 reword = ["ada", "grace"]   # soul folder names; or "on", or "off" (the default)
 ```
 
+**All at once, by hand.** `raveld reword-api <soul folder>` does the same
+rewording in one run, several calls at a time, still through Claude Code on
+the subscription. `raveld renote-api <soul folder>` writes again each note
+that judges conduct, from its own turns; run `reword-api` after it so the
+merges above are rebuilt. Both refuse while `reword` is on, so the daemon and
+the run never rewrite the same memory. `--log <dir>` runs on a copy, for a
+sample first; `--api` uses the Anthropic API with the key in the macOS
+keychain instead, which is faster and billed per call.
+
 A first pass catches up the whole past, so a new soul's memory is built the
 same way. At most 60 model calls go to one soul per pass, so one long
 catch-up never holds the other souls back.
@@ -452,7 +461,9 @@ no known mode, counts as `enforced`:
 
 `GET /ravel/health`, `GET /ravel/stores` and `GET /ravel/whoami` are always
 open. `whoami` says who raveld takes the caller to be. The `ravel` command
-sends the token `git lex identity token` prints, by itself. Every graph in a
+sends the token `git lex identity token` prints, by itself. The soul in a
+path is read the way the route reads it, percent-decoding included; a
+segment that decodes to `/` is refused with 400. Every graph in a
 ravel store is private to its soul, so `/ravel/stores` lists `graphs: []`.
 
 | Route | What it does |
