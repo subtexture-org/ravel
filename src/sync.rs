@@ -310,6 +310,18 @@ fn mirror_jsonl(src: &Path, dst: &Path) -> Result<(usize, usize)> {
 }
 
 /// Bring one mirror file up to its source. True when bytes were copied.
+/// Where a file handed over from another soul's mirror goes in this one: at
+/// the same path relative to the mirror, so a subagent's transcript stays
+/// under `<session>/subagents/`, where the memory reader knows to leave it
+/// out. A path outside any mirror keeps only its file name.
+fn mirror_relative(from: &Path) -> Option<PathBuf> {
+    from.ancestors()
+        .find(|a| a.ends_with(TRANSCRIPTS_SUBDIR))
+        .and_then(|root| from.strip_prefix(root).ok())
+        .map(Path::to_path_buf)
+        .or_else(|| from.file_name().map(PathBuf::from))
+}
+
 fn mirror_one(path: &Path, to: &Path) -> Result<bool> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent)
@@ -1290,15 +1302,15 @@ pub fn sync_soul_among(
     // Files from other souls that hold turns taken here.
     let mut handed_names = Vec::new();
     for from in &nb.handed {
-        let Some(file) = from.file_name() else {
+        let Some(rel) = mirror_relative(from) else {
             continue;
         };
-        if mirror_one(from, &mirror.join(file))? {
+        if mirror_one(from, &mirror.join(&rel))? {
             stats.mirrored += 1;
         } else {
             stats.unchanged += 1;
         }
-        handed_names.push(file.to_string_lossy().into_owned());
+        handed_names.push(rel.to_string_lossy().into_owned());
     }
 
     if mirror.is_dir() {
@@ -3396,6 +3408,81 @@ mod moved_session_tests {
         .collect();
         ids.sort();
         ids
+    }
+
+    #[test]
+    fn a_handed_subagent_transcript_keeps_its_path_and_stays_out_of_memory() {
+        let base = std::env::temp_dir().join(format!("ravel-handed-sub-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        for d in ["soul-a/.git", "soul-b/.git", "sessions-a", "sessions-b"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let a = fs::canonicalize(base.join("soul-a")).unwrap();
+        let b = fs::canonicalize(base.join("soul-b")).unwrap();
+        let (src_a, src_b) = (base.join("sessions-a"), base.join("sessions-b"));
+
+        // A session of soul A started a subagent that worked in soul B.
+        fs::write(
+            src_a.join("s1.jsonl"),
+            [prompt(1, &a), reply(2, &a)].concat(),
+        )
+        .unwrap();
+        let sub = src_a.join("s1").join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(
+            sub.join("agent-x.jsonl"),
+            [prompt(3, &b), reply(4, &b)].concat(),
+        )
+        .unwrap();
+
+        let for_a = Neighbours {
+            others: vec![b.clone()],
+            handed: vec![],
+        };
+        let st = sync_soul_among(&a, Some(&src_a), &for_a).unwrap();
+        let in_a = a
+            .join(TRANSCRIPTS_SUBDIR)
+            .join("s1/subagents/agent-x.jsonl");
+        assert!(st.handed_out.iter().any(|(f, o)| f == &in_a && o == &b));
+
+        let for_b = Neighbours {
+            others: vec![a.clone()],
+            handed: vec![in_a],
+        };
+        sync_soul_among(&b, Some(&src_b), &for_b).unwrap();
+        let mirror_b = b.join(TRANSCRIPTS_SUBDIR);
+        assert!(mirror_b.join("s1/subagents/agent-x.jsonl").is_file());
+        assert!(
+            !mirror_b.join("agent-x.jsonl").exists(),
+            "a subagent's file is never flattened into the top of the mirror"
+        );
+        assert!(turn_ids(&b).contains(&id(3)), "B still keeps the turns");
+        // A copy flattened by an older build is still known by its records.
+        let flat = mirror_b.join("agent-old.jsonl");
+        let sidechain = prompt(5, &b).replacen("{", "{\"isSidechain\":true,", 1);
+        fs::write(&flat, sidechain).unwrap();
+        assert!(
+            crate::memory_extract::conversations(&b).unwrap().is_empty(),
+            "a subagent's prompt is no one's words to remember"
+        );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn mirror_relative_keeps_the_path_under_the_mirror() {
+        let m = Path::new("/x/soul").join(TRANSCRIPTS_SUBDIR);
+        assert_eq!(
+            mirror_relative(&m.join("s1/subagents/agent-x.jsonl")),
+            Some(PathBuf::from("s1/subagents/agent-x.jsonl"))
+        );
+        assert_eq!(
+            mirror_relative(&m.join("s1.jsonl")),
+            Some(PathBuf::from("s1.jsonl"))
+        );
+        assert_eq!(
+            mirror_relative(Path::new("/elsewhere/s2.jsonl")),
+            Some(PathBuf::from("s2.jsonl"))
+        );
     }
 
     #[test]
