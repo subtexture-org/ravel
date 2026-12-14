@@ -77,16 +77,17 @@ current. What the soul is shown when it wakes is OptMem's format exactly.
 
 ## How it stays up to date
 
-raveld writes every soul's memory itself. You turn it on once, in
-`~/.config/ravel/config.yml`:
+raveld writes every soul's memory itself. You turn it on once, in ravel's
+`config.toml` (`~/.config/ravel/`, or `~/.config/subtexture/ravel/` with
+Subtexture set up):
 
-```yaml
-memory:
-  writer: claude-code        # the harness whose command line writes the memory
-  model: claude-haiku-5-5    # optional; this is the default
+```toml
+[memory]
+writer = "claude-code"        # the harness whose command line writes the memory
+model = "claude-haiku-5-5"    # optional; this is the default
 ```
 
-Without this block, raveld calls no model. It shows the memory that is there
+Without this table, raveld calls no model. It shows the memory that is there
 and writes nothing.
 
 With it, raveld looks at every soul every ten minutes. For each soul whose
@@ -158,14 +159,14 @@ checked against what it was built from with `ravel optmem open`.
 Rules a soul must always keep don't belong in a merge, which is built to lose
 detail. They belong in the soul's own documents.
 
-Every merge records which wording wrote it. Add `reword:` under `memory:` and
+Every merge records which wording wrote it. Add `reword` under `[memory]` and
 raveld rewrites the merges written in an older wording, smallest first, up to
 40 per soul per pass, after any new turns:
 
-```yaml
-memory:
-  writer: claude-code
-  reword: on          # or off (the default), or a list of soul names
+```toml
+[memory]
+writer = "claude-code"
+reword = "on"         # or "off" (the default), or a list of soul folder names
 ```
 
 ### Other harnesses
@@ -180,7 +181,7 @@ can do five things:
 5. keep its own session files out of the folders ravel reads transcripts from.
 
 Claude Code is built. Codex, Gemini CLI, Antigravity and Hermes are named: set
-one as `writer:` and raveld refuses by name, saying what that harness still
+one as `writer` and raveld refuses by name, saying what that harness still
 needs. The list lives in `src/writer.rs`.
 
 ### What the writer is shown
@@ -188,8 +189,8 @@ needs. The list lives in `src/writer.rs`.
 Only the soul's own life is shown:
 
 - what the soul said;
-- what its human said, labelled by name (set `human: goodlux` in
-  `~/.config/ravel/config.yml`);
+- what its human said, labelled by name (set `human = "goodlux"` at the top of
+  `config.toml`);
 - messages from other souls, labelled with the sender's name;
 - what the soul did: each tool call as one line inside the soul's turn, with
   how it came out, e.g. `[ran: Count banned words (rg -c face */test.json) →
@@ -211,14 +212,14 @@ Left out:
 A message another soul sends through herdr arrives as plain input, with no
 mark on it. ravel finds who sent it from the sender's own transcript: the
 `herdr agent prompt` command that sent it, matched by text and time. The
-possible senders are the other souls in `config.yml`. When herdr types a
+possible senders are the other souls raveld serves. When herdr types a
 message in while the human is typing, the turn is labelled as both.
 
 ## Checking it: `ravel optmem check`
 
 ```sh
 ravel optmem check           # this soul
-ravel optmem check 9bdf2a    # another, by id or path
+ravel optmem check ada       # another, by username, squad/username or path
 ```
 
 It checks a memory end to end, and exits with status 1 on any failure:
