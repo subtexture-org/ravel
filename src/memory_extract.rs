@@ -272,16 +272,35 @@ fn fold_actions(turns: Vec<ProseTurn>) -> Vec<ProseTurn> {
     out
 }
 
+/// A subagent's or workflow's transcript: under a `subagents` folder, or a
+/// file whose first record says `isSidechain`, wherever it was copied to.
+/// It is not the soul's own life. OptMem: a subagent must never write
+/// memory; its notes would arrive duplicated and wrong, and its task prompt
+/// would read as the human's words.
+fn is_subagent_transcript(p: &Path) -> bool {
+    use std::io::BufRead;
+    if p.components().any(|c| c.as_os_str() == "subagents") {
+        return true;
+    }
+    let Ok(f) = std::fs::File::open(p) else {
+        return false;
+    };
+    std::io::BufReader::new(f)
+        .lines()
+        .map_while(Result::ok)
+        .take(20)
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+        .find(|o| o.get("isSidechain").is_some())
+        .is_some_and(|o| o["isSidechain"] == serde_json::Value::Bool(true))
+}
+
 /// Every conversation in a soul's mirrors.
 pub fn conversations(repo: &Path) -> Result<Vec<Conversation>> {
     let mut out = Vec::new();
     let cc = repo.join(crate::sync::TRANSCRIPTS_SUBDIR);
     if cc.is_dir() {
         for p in crate::sync::walk_jsonl(&cc) {
-            // A subagent's or workflow's transcript is not the soul's own
-            // life. OptMem: a subagent must never write memory — its notes
-            // would arrive duplicated and wrong.
-            if p.components().any(|c| c.as_os_str() == "subagents") {
+            if is_subagent_transcript(&p) {
                 continue;
             }
             let Ok(s) = std::fs::read_to_string(&p) else {
@@ -577,7 +596,7 @@ pub fn conversations_unread(
     let cc = repo.join(crate::sync::TRANSCRIPTS_SUBDIR);
     if cc.is_dir() {
         for p in crate::sync::walk_jsonl(&cc) {
-            if p.components().any(|c| c.as_os_str() == "subagents") {
+            if is_subagent_transcript(&p) {
                 continue;
             }
             let id = p
