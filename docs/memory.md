@@ -181,7 +181,7 @@ can do five things:
 5. keep its own session files out of the folders ravel reads transcripts from.
 
 Claude Code is built. Codex, Gemini CLI, Antigravity and Hermes are named: set
-one as `writer:` and raveld refuses by name, saying what that harness still
+one as `writer` and raveld refuses by name, saying what that harness still
 needs. The list lives in `src/writer.rs`.
 
 ### What the writer is shown
@@ -219,7 +219,7 @@ message in while the human is typing, the turn is labelled as both.
 
 ```sh
 ravel optmem check           # this soul
-ravel optmem check 9bdf2a    # another, by id or path
+ravel optmem check ada       # another, by username, squad/username or path
 ```
 
 It checks a memory end to end, and exits with status 1 on any failure:

@@ -267,13 +267,16 @@ reword = ["ada", "grace"]   # soul folder names; or "on", or "off" (the default)
 ```
 
 **All at once, by hand.** `raveld reword-api <soul folder>` does the same
-rewording in one run, several calls at a time, still through Claude Code on
-the subscription. `raveld renote-api <soul folder>` writes again each note
-that judges conduct, from its own turns; run `reword-api` after it so the
-merges above are rebuilt. Both refuse while `reword` is on, so the daemon and
-the run never rewrite the same memory. `--log <dir>` runs on a copy, for a
-sample first; `--api` uses the Anthropic API with the key in the macOS
-keychain instead, which is faster and billed per call.
+rewording in one run, several calls at a time. Despite the name, it runs
+through Claude Code on the subscription; only `--api` switches to the
+Anthropic API, with the key in the macOS keychain, which is faster and billed
+per call. `raveld renote-api <soul folder>` writes again each note that
+passes judgement on how someone behaved (calling an act a mistake or a
+breach, say) rather than saying what happened, from that note's own turns;
+run `reword-api` after it so the merges above are rebuilt. Both refuse while
+`reword` is on, so the daemon and the run never rewrite the same memory.
+`--log <dir>` works on a copy of the memory in that folder and leaves the
+soul's own untouched, for a sample before the real run.
 
 A first pass catches up the whole past, so a new soul's memory is built the
 same way. At most 60 model calls go to one soul per pass, so one long
@@ -461,9 +464,10 @@ no known mode, counts as `enforced`:
 
 `GET /ravel/health`, `GET /ravel/stores` and `GET /ravel/whoami` are always
 open. `whoami` says who raveld takes the caller to be. The `ravel` command
-sends the token `git lex identity token` prints, by itself. The soul in a
-path is read the way the route reads it, percent-decoding included; a
-segment that decodes to `/` is refused with 400. Every graph in a
+sends the token `git lex identity token` prints, by itself. The check
+decodes `{org}` and `{store}` in the path the same way the route's handler
+does, so it always judges the soul the handler will serve; a segment that
+decodes to `/` is refused with 400. Every graph in a
 ravel store is private to its soul, so `/ravel/stores` lists `graphs: []`.
 
 | Route | What it does |
