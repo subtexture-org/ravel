@@ -313,13 +313,21 @@ fn mirror_jsonl(src: &Path, dst: &Path) -> Result<(usize, usize)> {
 /// Where a file handed over from another soul's mirror goes in this one: at
 /// the same path relative to the mirror, so a subagent's transcript stays
 /// under `<session>/subagents/`, where the memory reader knows to leave it
-/// out. A path outside any mirror keeps only its file name.
+/// out. A path outside any mirror has no place here: flattening it to its
+/// file name is how two subagents' files could collide, so it is refused.
 fn mirror_relative(from: &Path) -> Option<PathBuf> {
-    from.ancestors()
+    let rel = from
+        .ancestors()
         .find(|a| a.ends_with(TRANSCRIPTS_SUBDIR))
         .and_then(|root| from.strip_prefix(root).ok())
-        .map(Path::to_path_buf)
-        .or_else(|| from.file_name().map(PathBuf::from))
+        .map(Path::to_path_buf);
+    if rel.is_none() {
+        eprintln!(
+            "[raveld] not copying {}: a handed file must come from another soul's mirror",
+            from.display()
+        );
+    }
+    rel
 }
 
 fn mirror_one(path: &Path, to: &Path) -> Result<bool> {
@@ -3479,10 +3487,7 @@ mod moved_session_tests {
             mirror_relative(&m.join("s1.jsonl")),
             Some(PathBuf::from("s1.jsonl"))
         );
-        assert_eq!(
-            mirror_relative(Path::new("/elsewhere/s2.jsonl")),
-            Some(PathBuf::from("s2.jsonl"))
-        );
+        assert_eq!(mirror_relative(Path::new("/elsewhere/s2.jsonl")), None);
     }
 
     #[test]
