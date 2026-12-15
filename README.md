@@ -62,7 +62,7 @@ Commands default to the soul repository you are currently in. To query or inspec
 ```sh
 # 1. Any command starts the daemon if it is not running, then answers.
 ravel
-# raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.3, 2 passes, on http://127.0.0.1:7881
+# raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.4, 2 passes, on http://127.0.0.1:7881
 #   memory: written by claude-code (claude-haiku-5-5) on the subscription, every 10 min
 #   my-squad/ada  /home/me/souls/ada
 #       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s)
