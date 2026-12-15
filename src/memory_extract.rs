@@ -272,14 +272,22 @@ fn fold_actions(turns: Vec<ProseTurn>) -> Vec<ProseTurn> {
     out
 }
 
-/// A subagent's or workflow's transcript: under a `subagents` folder, or a
-/// file whose first record says `isSidechain`, wherever it was copied to.
-/// It is not the soul's own life. OptMem: a subagent must never write
-/// memory; its notes would arrive duplicated and wrong, and its task prompt
-/// would read as the human's words.
+/// A subagent's or workflow's transcript, wherever it was copied to: under
+/// a `subagents` folder, named `agent-*.jsonl` (the older layout kept them
+/// beside the sessions), or holding a record with an `agentId` or with
+/// `isSidechain: true`. Only subagent records carry `agentId`, and it
+/// travels with the content. Records are read up to the first that has
+/// either key, with no line cap: newer files open with several metadata
+/// lines first. It is not the soul's own life. OptMem: a subagent must
+/// never write memory; its notes would arrive duplicated and wrong, and its
+/// task prompt would read as the human's words.
 fn is_subagent_transcript(p: &Path) -> bool {
     use std::io::BufRead;
-    if p.components().any(|c| c.as_os_str() == "subagents") {
+    if p.components().any(|c| c.as_os_str() == "subagents")
+        || p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("agent-"))
+    {
         return true;
     }
     let Ok(f) = std::fs::File::open(p) else {
@@ -288,10 +296,11 @@ fn is_subagent_transcript(p: &Path) -> bool {
     std::io::BufReader::new(f)
         .lines()
         .map_while(Result::ok)
-        .take(20)
         .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
-        .find(|o| o.get("isSidechain").is_some())
-        .is_some_and(|o| o["isSidechain"] == serde_json::Value::Bool(true))
+        .find(|o| o.get("agentId").is_some() || o.get("isSidechain").is_some())
+        .is_some_and(|o| {
+            o.get("agentId").is_some() || o["isSidechain"] == serde_json::Value::Bool(true)
+        })
 }
 
 /// Every conversation in a soul's mirrors.
@@ -1045,6 +1054,36 @@ pub(crate) fn summary_schema() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_subagent_is_known_by_its_records_wherever_it_lies() {
+        let dir = std::env::temp_dir().join(format!("ravel-subagent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let meta = r#"{"type":"mode","mode":"default"}"#;
+        let write = |name: &str, last: &str| {
+            let mut s = String::new();
+            for _ in 0..25 {
+                s.push_str(meta);
+                s.push('\n');
+            }
+            s.push_str(last);
+            s.push('\n');
+            let p = dir.join(name);
+            std::fs::write(&p, s).unwrap();
+            p
+        };
+        let user = r#"{"type":"user","sessionId":"s1","message":{"role":"user","content":"hi"}"#;
+        // Past many metadata lines, and under a name that says nothing.
+        let side = write("s9.jsonl", &format!("{user},\"isSidechain\":true}}"));
+        let by_id = write("s8.jsonl", &format!("{user},\"agentId\":\"a1\"}}"));
+        let main = write("s1.jsonl", &format!("{user},\"isSidechain\":false}}"));
+        let named = write("agent-a2.jsonl", meta);
+        assert!(is_subagent_transcript(&side));
+        assert!(is_subagent_transcript(&by_id));
+        assert!(is_subagent_transcript(&named));
+        assert!(!is_subagent_transcript(&main));
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     /// #27: a check the soul ran reaches the writer, as one line beside its
     /// words, with how it came out; a read says nothing of the file unless
