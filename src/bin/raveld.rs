@@ -16,6 +16,13 @@
 //!                   one-off, the same way: write again each note that judges
 //!                   conduct ("breach", "without his OK"), from its own turns.
 //!                   Run reword-api after it, so the merges above are rebuilt.
+//!   raveld withdraw <soul folder> --why "<reason>" --by <name> [--dry-run]
+//!                   (<note id or #position>... | --subagent-notes)
+//!                   take notes back: each keeps its place, merges leave it
+//!                   out, and the wake shows it as withdrawn. No model call;
+//!                   the merges above are rebuilt the way an older wording is.
+//!                   --subagent-notes picks every note resting only on turns
+//!                   from subagent transcripts.
 //!
 //!   --api           write through the Anthropic API on the key in the
 //!                   keychain instead: faster, and billed per call, so only
@@ -82,6 +89,7 @@ fn main() -> Result<()> {
         }
         ["reword-api", path, rest @ ..] => reword_api(path, rest),
         ["renote-api", path, rest @ ..] => renote_api(path, rest),
+        ["withdraw", path, rest @ ..] => withdraw(path, rest),
         ["--version"] | ["-V"] => {
             println!("raveld {}", env!("CARGO_PKG_VERSION"));
             Ok(())
@@ -410,6 +418,85 @@ fn reword_api(path: &str, rest: &[&str]) -> Result<()> {
         r.stopped
             .map(|s| format!("; stopped: {s}"))
             .unwrap_or_default()
+    );
+    Ok(())
+}
+
+/// `raveld withdraw`: see the header.
+fn withdraw(path: &str, rest: &[&str]) -> Result<()> {
+    use ravel::{memory_extract, memory_log::MemoryLog, memory_relive};
+    let (mut why, mut by, mut dry, mut subagent) = (None, None, false, false);
+    let mut picked = Vec::new();
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        match *a {
+            "--why" => why = it.next().map(|s| s.to_string()),
+            "--by" => by = it.next().map(|s| s.to_string()),
+            "--dry-run" => dry = true,
+            "--subagent-notes" => subagent = true,
+            x if x.starts_with("--") => anyhow::bail!("raveld withdraw: unknown flag {x}"),
+            x => picked.push(x.to_string()),
+        }
+    }
+    let why = why.filter(|s| !s.trim().is_empty()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "raveld withdraw: --why \"<reason>\" is required; it is shown in place of the note"
+        )
+    })?;
+    let by = by
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| anyhow::anyhow!("raveld withdraw: --by <name> is required"))?;
+    anyhow::ensure!(
+        subagent != !picked.is_empty(),
+        "raveld withdraw: name the notes, or give --subagent-notes, not both"
+    );
+    let repo =
+        std::fs::canonicalize(path).map_err(|e| anyhow::anyhow!("raveld withdraw: {path}: {e}"))?;
+    let log = MemoryLog::for_soul(&repo);
+    let ms = log.memories()?;
+    anyhow::ensure!(!ms.is_empty(), "{} has no memory", repo.display());
+    let ids: Vec<String> = if subagent {
+        let sub = memory_extract::subagent_only_turns(&repo)?;
+        ms.iter()
+            .filter(|m| m.withdrawn.is_none())
+            .filter(|m| !m.turns.is_empty() && m.turns.iter().all(|t| sub.contains(t)))
+            .map(|m| m.id.clone())
+            .collect()
+    } else {
+        picked
+            .iter()
+            .map(|p| match p.strip_prefix('#') {
+                Some(n) => n
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| ms.get(i))
+                    .map(|m| m.id.clone())
+                    .ok_or_else(|| anyhow::anyhow!("no note {p}")),
+                None => Ok(p.clone()),
+            })
+            .collect::<Result<_>>()?
+    };
+    let at: std::collections::HashMap<&str, usize> = ms
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.id.as_str(), i))
+        .collect();
+    for id in &ids {
+        if let Some(&i) = at.get(id.as_str()) {
+            println!("#{i} {} {}", ms[i].date(), ms[i].text);
+        }
+    }
+    if dry {
+        println!(
+            "{} notes would be withdrawn (--dry-run: nothing written)",
+            ids.len()
+        );
+        return Ok(());
+    }
+    let n = log.withdraw(&ids, &why, &by)?;
+    let rebuild = memory_relive::to_reword(&log)?.len();
+    println!(
+        "{n} notes withdrawn; {rebuild} merges are now due to be written again, by raveld's reword or `raveld reword-api`"
     );
     Ok(())
 }

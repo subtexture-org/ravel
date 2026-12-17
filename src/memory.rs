@@ -163,17 +163,18 @@ pub fn block_line(b: Block, text: &str) -> String {
 
 /// What a merge is shown: OptMem's `nap_prompt` body. A block of at most
 /// [`RAW_MAX`] notes shows its notes; a bigger one its two halves' lines.
-/// `note(i)` is `(date, text)` of note i; `line(b)` is block b's text.
+/// `note(i)` is `(date, text)` of note i, or `None` for a note withdrawn,
+/// which is left out; `line(b)` is block b's text.
 pub fn nap_body(
     (lo, hi): Block,
-    note: impl Fn(usize) -> (String, String),
+    note: impl Fn(usize) -> Option<(String, String)>,
     line: impl Fn(Block) -> Option<String>,
 ) -> Result<String, String> {
     if hi - lo <= RAW_MAX {
         return Ok((lo..hi)
-            .map(|i| {
-                let (d, t) = note(i);
-                format!("  {}", note_line(i, &d, &t))
+            .filter_map(|i| {
+                let (d, t) = note(i)?;
+                Some(format!("  {}", note_line(i, &d, &t)))
             })
             .collect::<Vec<_>>()
             .join("\n"));
@@ -271,7 +272,7 @@ mod tests {
 
     #[test]
     fn small_blocks_merge_from_notes_big_ones_from_halves() {
-        let note = |i: usize| ("2026-01-01".to_string(), format!("n{i}"));
+        let note = |i: usize| Some(("2026-01-01".to_string(), format!("n{i}")));
         let body = nap_body((0, 4), note, |_| None).unwrap();
         assert_eq!(
             body,

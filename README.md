@@ -278,6 +278,15 @@ run `reword-api` after it so the merges above are rebuilt. Both refuse while
 `--log <dir>` works on a copy of the memory in that folder and leaves the
 soul's own untouched, for a sample before the real run.
 
+**Taking a note back.** `raveld withdraw <soul folder> --why "<reason>" --by
+<name> <note id or #position>...` withdraws notes that should never have been
+written. A withdrawn note keeps its place, so no other note's number moves;
+the wake shows `(withdrawn: <reason>)` in its place, merges leave it out, and
+its words stay in the log. The merges written over it are rebuilt the way an
+older wording is: by the daemon when `reword` is on, or by `reword-api`.
+`--subagent-notes` in place of the ids picks every note that rests only on a
+subagent's turns, and `--dry-run` lists the notes without writing anything.
+
 A first pass catches up the whole past, so a new soul's memory is built the
 same way. At most 60 model calls go to one soul per pass, so one long
 catch-up never holds the other souls back.

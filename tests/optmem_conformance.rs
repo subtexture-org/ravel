@@ -102,7 +102,7 @@ fn ravel_matches_optmem_byte_for_byte() {
                 break;
             };
             let body =
-                memory::nap_body(b, |k| notes[k].clone(), |c| tree.get(&c).cloned()).unwrap();
+                memory::nap_body(b, |k| Some(notes[k].clone()), |c| tree.get(&c).cloned()).unwrap();
             let ours = memory::nap_prompt(b, &body, todo.len() - 1);
             let theirs = out
                 .rsplit_once("Run: ")
