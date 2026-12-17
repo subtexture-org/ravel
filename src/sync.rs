@@ -628,7 +628,6 @@ fn owned_here(
 /// the dated copy is the start of the current file. A copy that differs
 /// anywhere may hold turns the current file has lost, and is kept in the store.
 fn superseded_by(path: &Path) -> Option<PathBuf> {
-    use std::io::Read;
     let name = path.file_name()?.to_str()?;
     let b = name.as_bytes();
     let dated = b.len() > 11
@@ -644,26 +643,59 @@ fn superseded_by(path: &Path) -> Option<PathBuf> {
         return None;
     }
     let current = path.with_file_name(&name[11..]);
-    let (old, new) = (
-        std::fs::metadata(path).ok()?,
-        std::fs::metadata(&current).ok()?,
-    );
-    if old.len() > new.len() {
+    starts(&current, path).then_some(current)
+}
+
+/// The subagent transcript a flat copy at the top of the mirror stands in
+/// for, when it is one: `agent-<id>.jsonl` directly under the mirror, whose
+/// records name the session it ran in, and `<session>/subagents/agent-<id>.jsonl`
+/// holds every byte of it. Earlier builds copied a handed subagent file to the
+/// top under its bare name; that copy loads first and claims the turns, so
+/// their own file is left without them. An `agent-` file with no such twin is
+/// a subagent in the older layout and is kept.
+fn flat_subagent_copy(mirror: &Path, path: &Path) -> Option<PathBuf> {
+    use std::io::BufRead;
+    if path.parent()? != mirror {
         return None;
     }
-    let (mut a, mut c) = (
-        std::fs::File::open(path).ok()?,
-        std::fs::File::open(&current).ok()?,
-    );
+    let name = path.file_name()?.to_str()?;
+    if !name.starts_with("agent-") {
+        return None;
+    }
+    let session = std::io::BufReader::new(std::fs::File::open(path).ok()?)
+        .lines()
+        .map_while(Result::ok)
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(&l).ok())
+        .find_map(|o| o.get("sessionId")?.as_str().map(str::to_string))?;
+    if session.is_empty() || session.contains(['/', '\\']) || session.starts_with('.') {
+        return None;
+    }
+    let twin = mirror.join(&session).join("subagents").join(name);
+    starts(&twin, path).then_some(twin)
+}
+
+/// Whether `whole` begins with every byte of `part`.
+fn starts(whole: &Path, part: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(p), Ok(w)) = (std::fs::metadata(part), std::fs::metadata(whole)) else {
+        return false;
+    };
+    if p.len() > w.len() {
+        return false;
+    }
+    let (Ok(mut a), Ok(mut c)) = (std::fs::File::open(part), std::fs::File::open(whole)) else {
+        return false;
+    };
     let (mut x, mut y) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
     loop {
-        let n = a.read(&mut x).ok()?;
+        let Ok(n) = a.read(&mut x) else {
+            return false;
+        };
         if n == 0 {
-            return Some(current);
+            return true;
         }
-        c.read_exact(&mut y[..n]).ok()?;
-        if x[..n] != y[..n] {
-            return None;
+        if c.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+            return false;
         }
     }
 }
@@ -1380,21 +1412,33 @@ pub fn sync_soul_among(
                 stats.superseded += 1;
                 continue;
             }
-            if manifest.get(&name) != Some(&len) {
-                if let Some(current) = superseded_by(&path) {
-                    let id = name.trim_end_matches(".jsonl");
-                    let g =
-                        oxigraph::model::NamedNode::new(graph::transcript_graph_iri(&names, id))?;
-                    graph::drop_graph(&store, &g)?;
-                    eprintln!(
-                        "[raveld] {name}: an older copy of {}, left out of the store",
-                        current.display()
-                    );
-                    manifest.remove(&name);
-                    manifest.insert(sup_key, len);
-                    stats.superseded += 1;
-                    continue;
+            // A flat subagent copy is checked even when it is unchanged: it
+            // was loaded by earlier builds and still holds its twin's turns.
+            let current = if manifest.get(&name) != Some(&len) {
+                superseded_by(&path).or_else(|| flat_subagent_copy(&mirror, &path))
+            } else {
+                flat_subagent_copy(&mirror, &path)
+            };
+            if let Some(current) = current {
+                let id = name.trim_end_matches(".jsonl");
+                let g = oxigraph::model::NamedNode::new(graph::transcript_graph_iri(&names, id))?;
+                graph::drop_graph(&store, &g)?;
+                eprintln!(
+                    "[raveld] {name}: an older copy of {}, left out of the store",
+                    current.display()
+                );
+                manifest.remove(&name);
+                manifest.remove(&format!("mark:{name}"));
+                manifest.insert(sup_key, len);
+                // The copy may have claimed turns of the current file, which
+                // then left them out; read it whole so it holds them again.
+                if let Ok(cur) = current.strip_prefix(&mirror) {
+                    let cur = cur.to_string_lossy().into_owned();
+                    manifest.remove(&format!("mark:{cur}"));
+                    manifest.remove(&cur);
                 }
+                stats.superseded += 1;
+                continue;
             }
             // Unchanged since its last successful ingest → the graph already
             // holds this projection; skip the parse. Makes a large backfilled
@@ -3473,6 +3517,79 @@ mod moved_session_tests {
             crate::memory_extract::conversations(&b).unwrap().is_empty(),
             "a subagent's prompt is no one's words to remember"
         );
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_flat_subagent_copy_gives_its_turns_back_to_its_own_file() {
+        let base = std::env::temp_dir().join(format!("ravel-flat-sub-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        for d in ["soul/.git", "sessions"] {
+            fs::create_dir_all(base.join(d)).unwrap();
+        }
+        let repo = fs::canonicalize(base.join("soul")).unwrap();
+        let src = base.join("sessions");
+        let mirror = repo.join(TRANSCRIPTS_SUBDIR);
+        let side = |r: String| r.replacen('{', "{\"sessionId\":\"s1\",\"isSidechain\":true,", 1);
+        let body = [side(prompt(3, &repo)), side(reply(4, &repo))].concat();
+        fs::write(
+            src.join("s1.jsonl"),
+            [prompt(1, &repo), reply(2, &repo)].concat(),
+        )
+        .unwrap();
+
+        // An earlier build left a flat copy at the top of the mirror and
+        // loaded it before its own file was there.
+        fs::create_dir_all(&mirror).unwrap();
+        fs::write(mirror.join("agent-x.jsonl"), &body).unwrap();
+        // A subagent in the older layout, with no twin, stays.
+        fs::write(mirror.join("agent-old.jsonl"), side(prompt(5, &repo))).unwrap();
+        sync_soul(&repo, Some(&src)).unwrap();
+        let owner = |n: u32| {
+            let store = graph::open_read_only(repo.join(STORE_SUBDIR)).unwrap();
+            let mut g: Vec<String> = graph::query_rows(
+                &store,
+                &format!(
+                    "SELECT ?g WHERE {{ GRAPH ?g {{ ?t <https://subtexture.org/ontology/ravel/turnId> \"{}\" }} }}",
+                    id(n)
+                ),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|r| r["g"].clone())
+            .collect();
+            g.sort();
+            g
+        };
+        assert_eq!(owner(3).len(), 1);
+        assert!(
+            !owner(3)[0].contains("subagents"),
+            "the flat copy owns it so far"
+        );
+
+        let sub = src.join("s1").join("subagents");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("agent-x.jsonl"), &body).unwrap();
+        let st = sync_soul(&repo, Some(&src)).unwrap();
+        assert_eq!(st.superseded, 1);
+        for n in [3, 4] {
+            let g = owner(n);
+            assert_eq!(g.len(), 1, "turn {n} is in one graph: {g:?}");
+            assert!(
+                g[0].contains("subagents"),
+                "turn {n} is its own file's: {g:?}"
+            );
+        }
+        assert_eq!(owner(5).len(), 1, "a subagent with no twin keeps its turns");
+        assert!(
+            mirror.join("agent-x.jsonl").is_file(),
+            "the copy itself is left on disk"
+        );
+
+        // Nothing changes on the next pass.
+        let st = sync_soul(&repo, Some(&src)).unwrap();
+        assert_eq!((st.sessions, st.superseded), (0, 1));
+        assert!(owner(3)[0].contains("subagents"));
         fs::remove_dir_all(&base).ok();
     }
 
