@@ -654,6 +654,11 @@ fn merge(
     left: usize,
     extra: Option<&str>,
 ) -> Result<bool> {
+    if memory_log::all_withdrawn(memories, b) {
+        keep_withdrawn(log, sums, b)?;
+        r.merges += 1;
+        return Ok(true);
+    }
     let mut prompt = memory_log::nap_prompt(memories, sums, b, left)?;
     if let Some(x) = extra {
         prompt = format!("{prompt}\n{x}\n");
@@ -695,6 +700,25 @@ fn merge(
     sums.insert(sm.block.clone(), sm);
     r.merges += 1;
     Ok(true)
+}
+
+/// The merge over notes that were all withdrawn: [`memory_log::WITHDRAWN_LINE`],
+/// kept without a model call.
+fn keep_withdrawn(
+    log: &MemoryLog,
+    sums: &mut std::collections::HashMap<String, Summary>,
+    b: memory::Block,
+) -> Result<()> {
+    let sm = Summary {
+        block: memory::block_id(b),
+        text: memory_log::WITHDRAWN_LINE.to_string(),
+        model: "none".to_string(),
+        written: chrono::Utc::now().to_rfc3339(),
+        wording: Some(memory_log::WORDING.to_string()),
+    };
+    log.append_summary(&sm)?;
+    sums.insert(sm.block.clone(), sm);
+    Ok(())
 }
 
 /// Answer every merge due over the log, in OptMem's order. `false` when the
@@ -775,9 +799,10 @@ pub fn to_repair(log: &MemoryLog) -> Result<Vec<memory::Block>> {
     Ok(with_ancestors(&sums, bad.into_iter()))
 }
 
-/// The merges written in an older wording than [`memory_log::WORDING`], in
-/// the order they must be rebuilt: smallest first, so every merge is rebuilt
-/// from halves already in the current wording.
+/// The merges written in an older wording than [`memory_log::WORDING`], or
+/// before a note under them was withdrawn, in the order they must be
+/// rebuilt: smallest first, so every merge is rebuilt from halves already
+/// in the current wording.
 pub fn to_reword(log: &MemoryLog) -> Result<Vec<memory::Block>> {
     to_reword_within(log, None)
 }
@@ -816,10 +841,28 @@ pub fn to_reword_where(
         k < revised.len() && revised[k] < b.1
     };
     let sums = log.summaries()?;
+    // A merge written before one of its notes was withdrawn still tells it.
+    let withdrawals = log.withdrawals()?;
+    let gone: Vec<(usize, String)> = if withdrawals.is_empty() {
+        Vec::new()
+    } else {
+        log.memories()?
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| withdrawals.get(&m.id).map(|w| (i, w.written.clone())))
+            .collect()
+    };
+    let tells_withdrawn = |b: memory::Block, s: &Summary| {
+        gone.iter()
+            .any(|(i, w)| *i >= b.0 && *i < b.1 && w.as_str() > s.written.as_str())
+    };
     let old: Vec<memory::Block> = sums
         .iter()
-        .filter(|(_, s)| s.wording.as_deref() != Some(memory_log::WORDING))
-        .filter_map(|(id, _)| memory::parse_block(id))
+        .filter_map(|(id, s)| memory::parse_block(id).map(|b| (b, s)))
+        .filter(|(b, s)| {
+            s.wording.as_deref() != Some(memory_log::WORDING) || tells_withdrawn(*b, s)
+        })
+        .map(|(b, _)| b)
         .collect();
     Ok(with_ancestors(&sums, old.into_iter())
         .into_iter()
@@ -939,7 +982,16 @@ pub fn reword_parallel(
         }
         let size = todo[i].1 - todo[i].0;
         let j = i + todo[i..].iter().take_while(|b| b.1 - b.0 == size).count();
-        let level = &todo[i..j];
+        let mut level: Vec<memory::Block> = Vec::new();
+        for &b in &todo[i..j] {
+            if memory_log::all_withdrawn(&memories, b) {
+                keep_withdrawn(log, &mut sums, b)?;
+                r.merges += 1;
+            } else {
+                level.push(b);
+            }
+        }
+        let level = &level[..];
         let prompts = level
             .iter()
             .enumerate()
@@ -1298,6 +1350,7 @@ pub fn relive(
                 text,
                 turns: cited.iter().map(|t| t.id.clone()).collect(),
                 model: llm.model().to_string(),
+                withdrawn: None,
             });
         }
         let ids: Vec<String> = stretch.iter().map(|s| s.turn.id.clone()).collect();
@@ -1920,6 +1973,7 @@ mod tests {
                 text: format!("note {k}"),
                 turns: vec![format!("t{k}")],
                 model: "m".into(),
+                withdrawn: None,
             })
             .collect();
         log.append_chunk(&notes, &[]).unwrap();
@@ -1949,6 +2003,76 @@ mod tests {
         assert!(memory_log::nap_prompt(&notes, &sums, (0, 4), 0)
             .unwrap()
             .ends_with(&format!("{} {}\n", memory_log::STORY, memory_log::TONE)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_withdrawn_note_keeps_its_place_and_the_merges_above_it_are_written_again() {
+        let dir = std::env::temp_dir().join(format!("ravel-withdraw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = MemoryLog::at(dir.join("out"));
+        let notes: Vec<Memory> = (0..4)
+            .map(|k| Memory {
+                id: format!("m{k}"),
+                ts: format!("2026-01-0{}T00:00:00Z", k + 1),
+                text: format!("note {k}"),
+                turns: vec![format!("t{k}")],
+                model: "m".into(),
+                withdrawn: None,
+            })
+            .collect();
+        log.append_chunk(&notes, &[]).unwrap();
+        let sm = |b: &str| Summary {
+            block: b.into(),
+            text: format!("old {b}"),
+            model: "m".into(),
+            written: "2026-01-05T00:00:00+00:00".into(),
+            wording: Some(memory_log::WORDING.into()),
+        };
+        for b in ["0-1", "2-3", "0-3"] {
+            log.append_summary(&sm(b)).unwrap();
+        }
+        assert!(to_reword(&log).unwrap().is_empty());
+        assert!(log.withdraw(&["nope".into()], "why", "goodlux").is_err());
+
+        // m0 and m1 withdrawn: 0-1 holds nothing now, 0-3 is out of date.
+        let ids = vec!["m0".to_string(), "m1".to_string(), "m0".to_string()];
+        assert_eq!(
+            log.withdraw(&ids, "a subagent's task", "goodlux").unwrap(),
+            2
+        );
+        assert_eq!(log.withdraw(&ids, "again", "goodlux").unwrap(), 0);
+        let ms = log.memories().unwrap();
+        assert_eq!(ms.len(), 4, "every note keeps its place");
+        assert_eq!(ms[0].withdrawn.as_deref(), Some("a subagent's task"));
+        assert_eq!(ms[0].text, "note 0", "its words stay in the log");
+        assert_eq!(to_reword(&log).unwrap(), vec![(0, 2), (0, 4)]);
+
+        let sums = log.summaries().unwrap();
+        let wake = memory_log::wake_view(&ms, &sums, 4, 100);
+        assert!(
+            wake.iter()
+                .any(|l| l.text == "(withdrawn: a subagent's task)"),
+            "{wake:?}"
+        );
+        assert!(!wake.iter().any(|l| l.text == "note 0"));
+
+        let fake = Fake(std::sync::Mutex::new(1));
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let r = reword(&fake, &dir, "soul", &log, 10, &stop).unwrap();
+        assert_eq!(r.merges, 2, "{r:?}");
+        assert_eq!(*fake.0.lock().unwrap(), 2, "one model call: 0-1 needs none");
+        let sums = log.summaries().unwrap();
+        assert_eq!(sums["0-1"].text, memory_log::WITHDRAWN_LINE);
+        assert_eq!(sums["0-3"].text, "S0-3");
+        assert!(to_reword(&log).unwrap().is_empty(), "written again once");
+
+        // A merge over a block with one note left shows only that note.
+        log.withdraw(&["m2".into()], "a subagent's task", "goodlux")
+            .unwrap();
+        let ms = log.memories().unwrap();
+        let p = memory_log::nap_prompt(&ms, &log.summaries().unwrap(), (2, 4), 0).unwrap();
+        assert!(p.contains("note 3") && !p.contains("note 2"), "{p}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2018,6 +2142,7 @@ mod renote_tests {
             text: text.into(),
             turns: vec![format!("t-{id}")],
             model: "m".into(),
+            withdrawn: None,
         };
         log.append_chunk(
             &[

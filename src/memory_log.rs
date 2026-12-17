@@ -14,6 +14,10 @@
 //!   (OptMem's `forget` then `nap` rewrites a block the same way).
 //! - `extracted.tsv`: turn ids already read, so a turn is read once however
 //!   many transcript files repeat it.
+//! - `withdrawn.jsonl`: notes taken back, one line each with the reason and
+//!   who took it back. Append-only. A withdrawn note keeps its place, so
+//!   every id after it stays; merges leave it out, and the wake shows that
+//!   it was withdrawn. Its text stays in `memories.jsonl`.
 //! - `dropped.tsv`: notes refused, and why. Audit only.
 
 use crate::memory::{self, Block};
@@ -37,6 +41,10 @@ pub struct Memory {
     /// Turn ids (the same ids as the store's `ravel:turnId`).
     pub turns: Vec<String>,
     pub model: String,
+    /// Why the note was withdrawn, when it was: set from `withdrawn.jsonl`
+    /// as the log is read, never written into `memories.jsonl`.
+    #[serde(default, skip_serializing)]
+    pub withdrawn: Option<String>,
 }
 
 impl Memory {
@@ -83,6 +91,21 @@ pub struct Revision {
     pub wording: String,
 }
 
+/// A note taken back: it stays in its place and is left out of every merge.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Withdrawal {
+    /// The note's id ([`Memory::id`]).
+    pub id: String,
+    pub why: String,
+    /// Who took it back: a soul's name, or goodlux.
+    pub by: String,
+    pub written: String,
+}
+
+/// What stands for a merge whose notes were all withdrawn. Written without a
+/// model call: there is nothing left to tell.
+pub const WITHDRAWN_LINE: &str = "(every note here was withdrawn)";
+
 pub struct MemoryLog {
     dir: PathBuf,
 }
@@ -104,19 +127,59 @@ impl MemoryLog {
         self.dir.join(name)
     }
 
-    /// Every note in OptMem's order, each with its latest rewrite applied.
+    /// Every note in OptMem's order, each with its latest rewrite applied
+    /// and its withdrawal, if it was withdrawn.
     pub fn memories(&self) -> Result<Vec<Memory>> {
         let mut ms: Vec<Memory> = read_jsonl(&self.path("memories.jsonl"))?;
         let revs = self.revisions()?;
-        if !revs.is_empty() {
-            for m in ms.iter_mut() {
-                if let Some(r) = revs.get(&m.id) {
-                    m.text = r.text.clone();
-                    m.model = r.model.clone();
-                }
+        let gone = self.withdrawals()?;
+        for m in ms.iter_mut() {
+            if let Some(r) = revs.get(&m.id) {
+                m.text = r.text.clone();
+                m.model = r.model.clone();
             }
+            m.withdrawn = gone.get(&m.id).map(|w| w.why.clone());
         }
         Ok(ms)
+    }
+
+    /// The withdrawal of each withdrawn note, by note id; the first one counts.
+    pub fn withdrawals(&self) -> Result<HashMap<String, Withdrawal>> {
+        let mut m = HashMap::new();
+        for w in read_jsonl::<Withdrawal>(&self.path("withdrawn.jsonl"))? {
+            m.entry(w.id.clone()).or_insert(w);
+        }
+        Ok(m)
+    }
+
+    /// Withdraw notes. A note already withdrawn is left as it is; returns
+    /// how many were newly withdrawn.
+    pub fn withdraw(&self, ids: &[String], why: &str, by: &str) -> Result<usize> {
+        let known: HashSet<String> = read_jsonl::<Memory>(&self.path("memories.jsonl"))?
+            .into_iter()
+            .map(|m| m.id)
+            .collect();
+        if let Some(bad) = ids.iter().find(|id| !known.contains(*id)) {
+            anyhow::bail!("no note {bad} in {}", self.dir.display());
+        }
+        let done = self.withdrawals()?;
+        let written = chrono::Utc::now().to_rfc3339();
+        let mut seen = HashSet::new();
+        let new: Vec<Withdrawal> = ids
+            .iter()
+            .filter(|id| !done.contains_key(*id) && seen.insert((*id).clone()))
+            .map(|id| Withdrawal {
+                id: id.clone(),
+                why: why.to_string(),
+                by: by.to_string(),
+                written: written.clone(),
+            })
+            .collect();
+        if !new.is_empty() {
+            std::fs::create_dir_all(&self.dir)?;
+            append_jsonl(&self.path("withdrawn.jsonl"), &new)?;
+        }
+        Ok(new.len())
     }
 
     /// The latest rewrite of each rewritten note, by note id.
@@ -266,7 +329,10 @@ pub fn nap_prompt(
 ) -> Result<String> {
     let body = memory::nap_body(
         b,
-        |i| (memories[i].date(), memories[i].text.clone()),
+        |i| {
+            let m = &memories[i];
+            m.withdrawn.is_none().then(|| (m.date(), m.text.clone()))
+        },
         |c| summaries.get(&memory::block_id(c)).map(|s| s.text.clone()),
     )
     .map_err(|e| anyhow::anyhow!(e))?;
@@ -274,6 +340,14 @@ pub fn nap_prompt(
         "{}{HAND_BACK}\n\n{STORY} {TONE}\n",
         memory::nap_prompt(b, &body, left)
     ))
+}
+
+/// Whether every note under `b` was withdrawn: its merge is
+/// [`WITHDRAWN_LINE`], with no model call.
+pub fn all_withdrawn(memories: &[Memory], (lo, hi): Block) -> bool {
+    memories
+        .get(lo..hi)
+        .is_some_and(|ms| ms.iter().all(|m| m.withdrawn.is_some()))
 }
 
 /// The merge wording in use, recorded on every merge. A merge written in
@@ -360,7 +434,10 @@ pub fn node_line(memories: &[Memory], summaries: &HashMap<String, Summary>, b: B
             level: 0,
             from: first.ts.clone(),
             to: first.ts.clone(),
-            text: first.text.clone(),
+            text: match &first.withdrawn {
+                Some(why) => format!("(withdrawn: {why})"),
+                None => first.text.clone(),
+            },
             date: first.date(),
             date_to: first.date(),
             pending: false,
@@ -466,7 +543,13 @@ pub fn project_nt(
         nt += &format!("{s} {} {} .\n", p("memoryLevel"), int(0));
         nt += &format!("{s} {} {} .\n", p("logStart"), int(i));
         nt += &format!("{s} {} {} .\n", p("logEnd"), int(i));
-        nt += &format!("{s} {} {} .\n", p("memoryText"), lit(&m.text));
+        // A withdrawn note is projected as the wake shows it, so no query
+        // finds its words; they stay in `memories.jsonl`.
+        let text = match &m.withdrawn {
+            Some(why) => format!("(withdrawn: {why})"),
+            None => m.text.clone(),
+        };
+        nt += &format!("{s} {} {} .\n", p("memoryText"), lit(&text));
         nt += &format!("{s} {} {} .\n", p("windowStart"), dt(&m.ts));
         nt += &format!("{s} {} {} .\n", p("windowEnd"), dt(&m.ts));
         nt += &format!("{s} {} {} .\n", p("memoryModel"), lit(&m.model));
@@ -545,7 +628,12 @@ pub fn project_into_store(repo: &Path) -> Result<()> {
 /// a log file cannot be read, which always means "make the graph".
 fn projection_stamp(repo: &Path, names: &crate::names::Names) -> Option<String> {
     let mut out = format!("{}\t{}", env!("CARGO_PKG_VERSION"), names.root());
-    for name in ["memories.jsonl", "summaries.jsonl", "revisions.jsonl"] {
+    for name in [
+        "memories.jsonl",
+        "summaries.jsonl",
+        "revisions.jsonl",
+        "withdrawn.jsonl",
+    ] {
         let p = repo.join(MEMORY_SUBDIR).join(name);
         match std::fs::metadata(&p) {
             Ok(m) => {
@@ -689,6 +777,7 @@ mod tests {
             text: format!("note {i}"),
             turns: vec![format!("t{i}")],
             model: "test".into(),
+            withdrawn: None,
         }
     }
 

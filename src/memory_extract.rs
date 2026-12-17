@@ -6,7 +6,7 @@
 //! The model that writes the memory is in `writer`.
 
 use crate::SourceKind;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -301,6 +301,39 @@ fn is_subagent_transcript(p: &Path) -> bool {
         .is_some_and(|o| {
             o.get("agentId").is_some() || o["isSidechain"] == serde_json::Value::Bool(true)
         })
+}
+
+/// Turn ids found only in a soul's subagent transcripts: the turns whose words
+/// are a subagent's task and work, never a person's. A turn a session also
+/// holds is not one of them.
+pub fn subagent_only_turns(repo: &Path) -> Result<std::collections::HashSet<String>> {
+    use std::io::BufRead;
+    let (mut sub, mut main) = (
+        std::collections::HashSet::new(),
+        std::collections::HashSet::new(),
+    );
+    let cc = repo.join(crate::sync::TRANSCRIPTS_SUBDIR);
+    if !cc.is_dir() {
+        return Ok(sub);
+    }
+    for p in crate::sync::walk_jsonl(&cc) {
+        let into = if is_subagent_transcript(&p) {
+            &mut sub
+        } else {
+            &mut main
+        };
+        let f = std::fs::File::open(&p).with_context(|| format!("reading {}", p.display()))?;
+        for l in std::io::BufReader::new(f).lines() {
+            let l = l.with_context(|| format!("reading {}", p.display()))?;
+            if let Ok(o) = serde_json::from_str::<serde_json::Value>(&l) {
+                if let Some(u) = o.get("uuid").and_then(|u| u.as_str()) {
+                    into.insert(u.to_string());
+                }
+            }
+        }
+    }
+    sub.retain(|t| !main.contains(t));
+    Ok(sub)
 }
 
 /// Every conversation in a soul's mirrors.
