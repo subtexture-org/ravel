@@ -52,7 +52,9 @@ With Subtexture set up on the machine, the file is
 `~/.config/subtexture/ravel/config.toml` instead, and it needs no `souls` and
 no `port`: the souls are the soul repos in `~/.config/subtexture/stores.toml`,
 the one registry every daemon reads, and the port comes from Subtexture's
-`config.toml`. An earlier `~/.config/ravel/config.yml` is still read when no
+`config.toml`. The ports ravel calls are read from the same `[ports]` table:
+`gitlex` for stored queries and `iris` for `--gliner`, with 7402, 7401 and 7406
+as the defaults for raveld, gitlexd and Iris. An earlier `~/.config/ravel/config.yml` is still read when no
 TOML file exists.
 
 ## Quick start
@@ -62,7 +64,7 @@ Commands default to the soul repository you are currently in. To query or inspec
 ```sh
 # 1. Any command starts the daemon if it is not running, then answers.
 ravel
-# raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.5, 2 passes, on http://127.0.0.1:7881
+# raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.5, 2 passes, on http://127.0.0.1:7402
 #   memory: written by claude-code (claude-haiku-5-5) on the subscription, every 10 min
 #   my-squad/ada  /home/me/souls/ada
 #       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s)

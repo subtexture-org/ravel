@@ -8,8 +8,12 @@ use serde_json::Value;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// gitlexd, git-lex's daemon. The address git-lex and Pan use too.
-pub const GITLEXD: &str = "http://127.0.0.1:7880";
+/// gitlexd, git-lex's daemon: `[ports] gitlex` (or `git-lex`) in
+/// Subtexture's shared config, otherwise its place in the daemon block.
+pub fn gitlexd_url() -> Result<String> {
+    let port = config::peer_port(&["gitlex", "git-lex"], config::DEFAULT_GITLEXD_PORT)?;
+    Ok(format!("http://127.0.0.1:{port}"))
+}
 
 pub struct Client {
     base: String,
@@ -121,12 +125,12 @@ impl Client {
     /// queries live in git-lex repositories, and every tool fetches them
     /// from gitlexd with its parameters already filled in (stored-query
     /// spec). The same token says who is asking.
-    pub fn gitlexd(&self) -> Self {
-        Self {
-            base: GITLEXD.to_string(),
+    pub fn gitlexd(&self) -> Result<Self> {
+        Ok(Self {
+            base: gitlexd_url()?,
             http: self.http.clone(),
             token: self.token.clone(),
-        }
+        })
     }
 
     pub fn get(&self, path: &str) -> Result<Value> {

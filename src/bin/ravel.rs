@@ -909,7 +909,8 @@ fn stored_query(client: &Client, id: &str, qid: &str, params: &[&str], json: boo
     // Another service's query is refused before its parameters are asked
     // for: telling someone to give image=<iri> to a query ravel will never
     // run sends them the wrong way. The list knows each query's service.
-    if let Ok(list) = client.gitlexd().get(&format!("/git-lex/{id}/query")) {
+    let gitlexd = client.gitlexd()?;
+    if let Ok(list) = gitlexd.get(&format!("/git-lex/{id}/query")) {
         let other = list["queries"]
             .as_array()
             .into_iter()
@@ -939,8 +940,7 @@ fn stored_query(client: &Client, id: &str, qid: &str, params: &[&str], json: boo
         }
         p.insert(k.to_string(), Value::String(v.to_string()));
     }
-    let q = client
-        .gitlexd()
+    let q = gitlexd
         .post(
             // The id goes in the body: `<` cannot go in an address. A bare
             // name is refused by gitlexd, with the quoted form to copy.
@@ -968,7 +968,7 @@ fn stored_query(client: &Client, id: &str, qid: &str, params: &[&str], json: boo
 /// `ravel query` with no id: the stored queries the caller's soul has.
 fn stored_list(client: &Client, id: &str) -> Result<()> {
     let v = client
-        .gitlexd()
+        .gitlexd()?
         .get(&format!("/git-lex/{id}/query"))
         .context("gitlexd could not list the stored queries")?;
     let list = v["queries"]

@@ -11,7 +11,7 @@ fn main() -> anyhow::Result<()> {
         [_, repo, conversation, g] if g == "gliner" => (
             repo,
             conversation,
-            MentionFinder::Gliner(ravel::topology::DEFAULT_IRIS_URL.to_string()),
+            MentionFinder::Gliner(ravel::topology::default_iris_url()?),
         ),
         _ => anyhow::bail!(
             "usage: topology_measure <soul-folder> <conversation-id | latest> [gliner]"

@@ -311,10 +311,10 @@ async fn topology_measure(
     use crate::topology_store::MentionFinder;
     let finder = match b.backend.as_deref() {
         None | Some("pattern") => MentionFinder::Pattern,
-        Some("gliner") => MentionFinder::Gliner(
-            b.iris_url
-                .unwrap_or_else(|| crate::topology::DEFAULT_IRIS_URL.to_string()),
-        ),
+        Some("gliner") => MentionFinder::Gliner(match b.iris_url {
+            Some(u) => u,
+            None => crate::topology::default_iris_url().map_err(internal)?,
+        }),
         Some(other) => {
             return Err(bad(format!(
                 "no mention finder {other:?}; there are pattern and gliner"
