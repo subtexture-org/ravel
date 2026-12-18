@@ -739,9 +739,14 @@ pub fn extract_from_model(text: &str, result: &Value) -> Result<Extracted> {
     })
 }
 
-/// Where Iris answers entity and relation extraction when nothing else is
-/// configured.
-pub const DEFAULT_IRIS_URL: &str = "http://127.0.0.1:1215/gliner2-extract";
+/// Where Iris answers entity and relation extraction when the caller names
+/// no other place: the Iris door at `[ports] iris` in Subtexture's shared
+/// config, otherwise its place in the daemon block.
+pub fn default_iris_url() -> anyhow::Result<String> {
+    let port =
+        crate::daemon::config::peer_port(&["iris"], crate::daemon::config::DEFAULT_IRIS_PORT)?;
+    Ok(format!("http://127.0.0.1:{port}/gliner2-extract"))
+}
 /// The model's confidence below which a span is not reported.
 const MODEL_THRESHOLD: f64 = 0.48;
 /// Turns sent to the model in one request.

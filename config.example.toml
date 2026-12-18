@@ -12,7 +12,7 @@
 
 # With Subtexture set up, leave this out: the port is `[ports] ravel` in
 # ~/.config/subtexture/config.toml.
-port = 7881
+port = 7402
 
 # How often raveld looks for new or grown transcripts. A pass over an
 # unchanged soul costs about a second, so this can be short.

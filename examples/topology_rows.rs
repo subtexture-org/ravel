@@ -15,7 +15,7 @@ fn main() -> anyhow::Result<()> {
     let turns = filter_and_classify(&turns_from_json(&std::fs::read_to_string(path)?)?, None);
     let found: Vec<_> = match std::env::args().nth(2).as_deref() {
         Some("gliner") => {
-            ravel::topology::extract_with_model(ravel::topology::DEFAULT_IRIS_URL, &turns)?
+            ravel::topology::extract_with_model(&ravel::topology::default_iris_url()?, &turns)?
         }
         _ => turns.iter().map(|t| extract_pattern(&t.text)).collect(),
     };

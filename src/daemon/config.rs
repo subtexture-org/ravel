@@ -11,7 +11,7 @@
 //! 3. `~/.config/ravel/config.yml`, the earlier format, same keys.
 //!
 //! ```toml
-//! port = 7881
+//! port = 7402
 //! interval_secs = 30
 //! souls = ["~/repos/squad/juniper"]   # ravel on its own only
 //! human = "Sam"             # optional; the human the souls work with, by name
@@ -31,8 +31,12 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
-/// 7881 for now, per goodlux.
-pub const DEFAULT_PORT: u16 = 7881;
+/// raveld's place in the Subtexture daemon block (7400–7499), per goodlux.
+pub const DEFAULT_PORT: u16 = 7402;
+/// gitlexd's, in the same block.
+pub const DEFAULT_GITLEXD_PORT: u16 = 7401;
+/// The Iris door's, in the same block.
+pub const DEFAULT_IRIS_PORT: u16 = 7406;
 /// How often the daemon looks for new or grown transcripts. A pass over an
 /// unchanged soul costs about a second (the ingest manifest skips everything
 /// it has seen), so this can be short.
@@ -256,7 +260,7 @@ impl DaemonConfig {
             }
             cfg.souls = registered_souls(&registry)?;
             if !cfg.port_set {
-                if let Some(port) = shared_port(&paths.global_config_file())? {
+                if let Some(port) = shared_port(&paths.global_config_file(), &["ravel"])? {
                     cfg.port = port;
                 }
             }
@@ -333,8 +337,16 @@ impl DaemonConfig {
     }
 }
 
-/// `[ports] ravel` in Subtexture's shared config, when it names one.
-fn shared_port(file: &Path) -> Result<Option<u16>> {
+/// The port a peer daemon answers on: the first of `keys` under `[ports]` in
+/// Subtexture's shared config, otherwise `default`. A value that is not a
+/// port is an error, never a silent fall back to the default.
+pub fn peer_port(keys: &[&str], default: u16) -> Result<u16> {
+    Ok(shared_port(&paths().global_config_file(), keys)?.unwrap_or(default))
+}
+
+/// The first of `keys` under `[ports]` in Subtexture's shared config, when
+/// it names one.
+fn shared_port(file: &Path, keys: &[&str]) -> Result<Option<u16>> {
     let text = match std::fs::read_to_string(file) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -342,14 +354,16 @@ fn shared_port(file: &Path) -> Result<Option<u16>> {
     };
     let global: Global =
         toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
-    match global.ports.get("ravel") {
-        None => Ok(None),
-        Some(v) => v
-            .as_integer()
-            .and_then(|n| u16::try_from(n).ok())
-            .map(Some)
-            .with_context(|| format!("[ports] ravel in {} is not a port", file.display())),
-    }
+    let Some((key, v)) = keys
+        .iter()
+        .find_map(|k| global.ports.get(*k).map(|v| (k, v)))
+    else {
+        return Ok(None);
+    };
+    v.as_integer()
+        .and_then(|n| u16::try_from(n).ok())
+        .map(Some)
+        .with_context(|| format!("[ports] {key} in {} is not a port", file.display()))
 }
 
 #[cfg(test)]
@@ -474,6 +488,22 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_port_is_the_first_key_named_and_a_bad_one_is_refused() {
+        let dir = std::env::temp_dir().join(format!("ravel-peer-port-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("config.toml");
+        std::fs::write(&f, "[ports]\n\"git-lex\" = 7411\niris = \"soon\"\n").unwrap();
+        assert_eq!(shared_port(&f, &["gitlex", "git-lex"]).unwrap(), Some(7411));
+        assert_eq!(shared_port(&f, &["pan"]).unwrap(), None);
+        assert!(shared_port(&f, &["iris"]).is_err());
+        assert_eq!(
+            shared_port(&dir.join("absent.toml"), &["iris"]).unwrap(),
+            None
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn under_subtexture_the_souls_come_from_the_registry_and_only_souls() {
         let (home, paths) = subtexture_home("registry");
         let souls = registered_souls(&paths.stores_registry_file()).unwrap();
@@ -483,7 +513,7 @@ mod tests {
             .collect();
         assert_eq!(names, ["juniper", "sorrel"]);
         assert_eq!(
-            shared_port(&paths.global_config_file()).unwrap(),
+            shared_port(&paths.global_config_file(), &["ravel"]).unwrap(),
             Some(7999)
         );
         std::fs::remove_dir_all(&home).unwrap();
