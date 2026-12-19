@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 
 /// gitlexd, git-lex's daemon: `[ports] gitlex` (or `git-lex`) in
 /// Subtexture's shared config, otherwise its place in the daemon block.
+/// There is no separate override: the port table is the one place to move
+/// it.
 pub fn gitlexd_url() -> Result<String> {
     let port = config::peer_port(&["gitlex", "git-lex"], config::DEFAULT_GITLEXD_PORT)?;
     Ok(format!("http://127.0.0.1:{port}"))
