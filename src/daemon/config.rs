@@ -244,11 +244,13 @@ pub fn expand_tilde(p: &str) -> PathBuf {
 
 impl DaemonConfig {
     pub fn load() -> Result<Self> {
-        let paths = paths();
-        let mut cfg = Self::load_from(&config_path_in(&paths))?;
-        // Under Subtexture the registry is the list of souls and the shared
-        // config names the port; the YAML keeps its own list until it is
-        // replaced.
+        Self::load_in(&paths())
+    }
+
+    fn load_in(paths: &tessera::SubtexturePaths) -> Result<Self> {
+        let mut cfg = Self::load_from(&config_path_in(paths))?;
+        // Under Subtexture the registry is the list of souls; the YAML keeps
+        // its own list until it is replaced.
         let registry = paths.stores_registry_file();
         if cfg.path.extension().is_some_and(|e| e == "toml") && registry.exists() {
             if !cfg.souls.is_empty() {
@@ -259,11 +261,21 @@ impl DaemonConfig {
                 ));
             }
             cfg.souls = registered_souls(&registry)?;
-            if !cfg.port_set {
-                if let Some(port) = shared_port(&paths.global_config_file(), &["ravel"])? {
-                    cfg.port = port;
-                }
+        }
+        // The machine's port table wins over ravel's own file, whatever its
+        // format, so a port left behind in an older file cannot keep raveld
+        // somewhere its peers do not look. The difference is said.
+        let global = paths.global_config_file();
+        if let Some(port) = shared_port(&global, &["ravel"])? {
+            if cfg.port_set && cfg.port != port {
+                cfg.warnings.push(format!(
+                    "port {} in {} is not used: [ports] ravel = {port} in {} wins",
+                    cfg.port,
+                    cfg.path.display(),
+                    global.display()
+                ));
             }
+            cfg.port = port;
         }
         Ok(cfg)
     }
@@ -362,6 +374,7 @@ fn shared_port(file: &Path, keys: &[&str]) -> Result<Option<u16>> {
     };
     v.as_integer()
         .and_then(|n| u16::try_from(n).ok())
+        .filter(|&n| n != 0)
         .map(Some)
         .with_context(|| format!("[ports] {key} in {} is not a port", file.display()))
 }
@@ -488,13 +501,37 @@ mod tests {
     }
 
     #[test]
+    fn the_port_table_wins_over_a_port_left_in_ravels_own_file() {
+        let (home, paths) = subtexture_home("port-wins");
+        std::fs::write(paths.app_config_file("ravel"), "port = 7881\n").unwrap();
+        let cfg = DaemonConfig::load_in(&paths).unwrap();
+        assert_eq!(cfg.port, 7999);
+        assert!(
+            cfg.warnings.iter().any(|w| w.contains("port 7881")),
+            "{:?}",
+            cfg.warnings
+        );
+        std::fs::write(paths.app_config_file("ravel"), "port = 7999\n").unwrap();
+        assert!(DaemonConfig::load_in(&paths).unwrap().warnings.is_empty());
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
     fn a_peer_port_is_the_first_key_named_and_a_bad_one_is_refused() {
         let dir = std::env::temp_dir().join(format!("ravel-peer-port-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let f = dir.join("config.toml");
-        std::fs::write(&f, "[ports]\n\"git-lex\" = 7411\niris = \"soon\"\n").unwrap();
+        std::fs::write(
+            &f,
+            "[ports]\n\"git-lex\" = 7411\niris = \"soon\"\npan = 0\n",
+        )
+        .unwrap();
         assert_eq!(shared_port(&f, &["gitlex", "git-lex"]).unwrap(), Some(7411));
-        assert_eq!(shared_port(&f, &["pan"]).unwrap(), None);
+        assert!(
+            shared_port(&f, &["pan"]).is_err(),
+            "port 0 would bind anywhere"
+        );
+        assert_eq!(shared_port(&f, &["horae"]).unwrap(), None);
         assert!(shared_port(&f, &["iris"]).is_err());
         assert_eq!(
             shared_port(&dir.join("absent.toml"), &["iris"]).unwrap(),
