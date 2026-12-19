@@ -649,13 +649,14 @@ fn merge(
     r: &mut ReliveReport,
     soul: &str,
     memories: &[Memory],
+    read_at: &str,
     sums: &mut std::collections::HashMap<String, Summary>,
     b: memory::Block,
     left: usize,
     extra: Option<&str>,
 ) -> Result<bool> {
     if memory_log::all_withdrawn(memories, b) {
-        keep_withdrawn(log, sums, b)?;
+        keep_withdrawn(log, sums, b, read_at)?;
         r.merges += 1;
         return Ok(true);
     }
@@ -685,7 +686,7 @@ fn merge(
         block: memory::block_id(b),
         text,
         model: llm.model().to_string(),
-        written: chrono::Utc::now().to_rfc3339(),
+        written: read_at.to_string(),
         // A rebuild with extra words is a trial, not the current wording.
         wording: Some(
             if extra.is_some() {
@@ -708,17 +709,29 @@ fn keep_withdrawn(
     log: &MemoryLog,
     sums: &mut std::collections::HashMap<String, Summary>,
     b: memory::Block,
+    read_at: &str,
 ) -> Result<()> {
     let sm = Summary {
         block: memory::block_id(b),
         text: memory_log::WITHDRAWN_LINE.to_string(),
         model: "none".to_string(),
-        written: chrono::Utc::now().to_rfc3339(),
+        written: read_at.to_string(),
         wording: Some(memory_log::WORDING.to_string()),
     };
     log.append_summary(&sm)?;
     sums.insert(sm.block.clone(), sm);
     Ok(())
+}
+
+/// When a pass reads the notes, as a merge's `written` stamp. A merge is
+/// stamped with the time its notes were read, not the time it finished: a
+/// withdrawal that lands while the model is writing must still make the
+/// merge stale (see [`to_reword_where`]). Every stamp comes from here or
+/// from the same `to_rfc3339`, so plain string order is time order: the
+/// offset's `+` sorts below `.` and the digits, so fractions of different
+/// lengths still order.
+fn read_time() -> String {
+    chrono::Utc::now().to_rfc3339()
 }
 
 /// Answer every merge due over the log, in OptMem's order. `false` when the
@@ -731,6 +744,7 @@ fn nap(
     soul: &str,
     take_call: &mut dyn FnMut(&mut ReliveReport) -> bool,
 ) -> Result<bool> {
+    let read_at = read_time();
     let memories = log.memories()?;
     let mut sums = log.summaries()?;
     let t = memories.len();
@@ -749,6 +763,7 @@ fn nap(
             r,
             soul,
             &memories,
+            &read_at,
             &mut sums,
             b,
             todo.len() - 1,
@@ -895,6 +910,7 @@ fn rebuild_blocks(
 ) -> Result<ReliveReport> {
     let mut r = ReliveReport::default();
     let sys = soul_system(repo, soul);
+    let read_at = read_time();
     let memories = log.memories()?;
     let mut sums = log.summaries()?;
     for (k, &b) in todo.iter().enumerate() {
@@ -913,6 +929,7 @@ fn rebuild_blocks(
             &mut r,
             soul,
             &memories,
+            &read_at,
             &mut sums,
             b,
             todo.len() - 1 - k,
@@ -971,6 +988,7 @@ pub fn reword_parallel(
         .take(limit)
         .collect();
     let sys = soul_system(repo, soul);
+    let read_at = read_time();
     let memories = log.memories()?;
     let mut sums = log.summaries()?;
     let mut r = ReliveReport::default();
@@ -985,7 +1003,7 @@ pub fn reword_parallel(
         let mut level: Vec<memory::Block> = Vec::new();
         for &b in &todo[i..j] {
             if memory_log::all_withdrawn(&memories, b) {
-                keep_withdrawn(log, &mut sums, b)?;
+                keep_withdrawn(log, &mut sums, b, &read_at)?;
                 r.merges += 1;
             } else {
                 level.push(b);
@@ -1024,7 +1042,7 @@ pub fn reword_parallel(
                         block: memory::block_id(b),
                         text,
                         model: llm.model().to_string(),
-                        written: chrono::Utc::now().to_rfc3339(),
+                        written: read_at.clone(),
                         wording: Some(memory_log::WORDING.to_string()),
                     };
                     log.append_summary(&sm)?;
@@ -1091,6 +1109,7 @@ pub fn rebuild(
 ) -> Result<ReliveReport> {
     let mut r = ReliveReport::default();
     let sys = soul_system(repo, soul);
+    let read_at = read_time();
     let memories = log.memories()?;
     let mut sums = log.summaries()?;
     loop {
@@ -1103,6 +1122,7 @@ pub fn rebuild(
             &mut r,
             soul,
             &memories,
+            &read_at,
             &mut sums,
             b,
             todo.len() - 1,
@@ -2073,6 +2093,68 @@ mod tests {
         let ms = log.memories().unwrap();
         let p = memory_log::nap_prompt(&ms, &log.summaries().unwrap(), (2, 4), 0).unwrap();
         assert!(p.contains("note 3") && !p.contains("note 2"), "{p}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Answers a merge, but a withdrawal lands in the log while it is
+    /// writing, as `raveld withdraw` can from another process.
+    struct WithdrawsMidMerge(MemoryLog);
+    impl Llm for WithdrawsMidMerge {
+        fn model(&self) -> &str {
+            "fake"
+        }
+        fn json(&self, _: &str, user: &str, _: &Value) -> Result<(Value, u64, u64)> {
+            let id = user
+                .strip_prefix("Compress memories #")
+                .and_then(|r| r.split_whitespace().next())
+                .unwrap_or("?")
+                .to_string();
+            self.0.withdraw(&["m3".into()], "late", "goodlux")?;
+            Ok((json!({ "text": format!("S{id}") }), 1, 1))
+        }
+    }
+
+    #[test]
+    fn a_withdrawal_that_lands_while_a_merge_is_written_leaves_it_stale() {
+        let dir = std::env::temp_dir().join(format!("ravel-withdraw-race-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = MemoryLog::at(dir.join("out"));
+        let notes: Vec<Memory> = (0..4)
+            .map(|k| Memory {
+                id: format!("m{k}"),
+                ts: format!("2026-01-0{}T00:00:00Z", k + 1),
+                text: format!("note {k}"),
+                turns: vec![format!("t{k}")],
+                model: "m".into(),
+                withdrawn: None,
+            })
+            .collect();
+        log.append_chunk(&notes, &[]).unwrap();
+        for b in ["0-1", "2-3", "0-3"] {
+            log.append_summary(&Summary {
+                block: b.into(),
+                text: format!("old {b}"),
+                model: "m".into(),
+                written: "2026-01-05T00:00:00+00:00".into(),
+                wording: Some(memory_log::WORDING.into()),
+            })
+            .unwrap();
+        }
+        log.withdraw(&["m2".into()], "first", "goodlux").unwrap();
+        assert_eq!(to_reword(&log).unwrap(), vec![(2, 4), (0, 4)]);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        reword(
+            &WithdrawsMidMerge(MemoryLog::at(dir.join("out"))),
+            &dir,
+            "soul",
+            &log,
+            10,
+            &stop,
+        )
+        .unwrap();
+        // Both merges were written from notes read before m3 was withdrawn,
+        // so both still tell it and are due again.
+        assert_eq!(to_reword(&log).unwrap(), vec![(2, 4), (0, 4)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

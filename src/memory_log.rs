@@ -92,6 +92,13 @@ pub struct Revision {
 }
 
 /// A note taken back: it stays in its place and is left out of every merge.
+///
+/// `withdrawn.jsonl` is read first-wins, where revisions and summaries are
+/// last-wins: there is no way to restore a note, so a second line for one
+/// note can only come from two writers racing, and keeping the first keeps
+/// its `written` from moving later and forcing merges to be written again
+/// for nothing. If a restore is ever added, the file becomes an event log
+/// read last-wins; nothing else should rest on first-wins.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Withdrawal {
     /// The note's id ([`Memory::id`]).
