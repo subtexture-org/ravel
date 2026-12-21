@@ -54,9 +54,9 @@ no `port`: the souls are the soul repos in `~/.config/subtexture/stores.toml`,
 the one registry every daemon reads, and the port comes from Subtexture's
 `config.toml`. The ports ravel calls are read from the same `[ports]` table:
 `gitlex` for stored queries and `iris` for `--gliner`, with 7402, 7401 and 7406
-as the defaults for raveld, gitlexd and Iris. When `[ports] ravel` is set it
-wins: a `port` left in ravel's own file is not used, and raveld says so in its
-config problems. A port of 0 is refused. An earlier `~/.config/ravel/config.yml`
+as the defaults for raveld, gitlexd and Iris. When `ravel` under `[ports]` is set
+it wins: a `port` left in ravel's own file is not used, and raveld says so in
+`config_problems` on `/ravel/health`. A port of 0 is refused. An earlier `~/.config/ravel/config.yml`
 is still read when no TOML file exists.
 
 ## Quick start
