@@ -54,8 +54,10 @@ no `port`: the souls are the soul repos in `~/.config/subtexture/stores.toml`,
 the one registry every daemon reads, and the port comes from Subtexture's
 `config.toml`. The ports ravel calls are read from the same `[ports]` table:
 `gitlex` for stored queries and `iris` for `--gliner`, with 7402, 7401 and 7406
-as the defaults for raveld, gitlexd and Iris. An earlier `~/.config/ravel/config.yml` is still read when no
-TOML file exists.
+as the defaults for raveld, gitlexd and Iris. When `ravel` under `[ports]` is set
+it wins: a `port` left in ravel's own file is not used, and raveld says so in
+`config_problems` on `/ravel/health`. A port of 0 is refused. An earlier `~/.config/ravel/config.yml`
+is still read when no TOML file exists.
 
 ## Quick start
 
@@ -484,7 +486,7 @@ ravel store is private to its soul, so `/ravel/stores` lists `graphs: []`.
 | Route | What it does |
 |---|---|
 | `GET /ravel/health` | the daemon, from memory |
-| `GET /ravel/stores` | every soul served: `org`, `store`, `base`, `folder`, `as_of`, `graphs` (enforced: `folder` only to its soul or the owner) |
+| `GET /ravel/stores` | every soul served: `org`, `store`, `base`, `folder`, `as_of`, `graphs`, and its last pass (enforced: other callers get only `org`, `store`, `base`, `as_of`, `graphs`) |
 | `GET /ravel/whoami` | the caller, as raveld sees it |
 | `POST /ravel/sync` | a pass over every soul (machine owner) |
 | `POST /ravel/shutdown` | stop raveld (machine owner) |
