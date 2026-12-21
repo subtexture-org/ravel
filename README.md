@@ -308,6 +308,28 @@ writer. Claude Code is built. Codex, Gemini CLI, Antigravity and Hermes are
 named in the config and refuse with what each one still needs
 (`src/writer.rs`).
 
+**A model server.** `writer = "openai-compatible"` sends each prompt to any
+server that speaks the OpenAI chat API and holds an answer to a JSON schema:
+llama-server, `mlx_lm.server` or Ollama on this machine, or a hosted API.
+`url` and `model` are required:
+
+```toml
+[memory]
+writer = "openai-compatible"
+url = "http://127.0.0.1:8080/v1"   # the server's base URL, up to /v1
+model = "my-local-model"           # the name the server knows it by
+# keychain = "ravel-my-api-key"    # for a hosted API: the keychain entry
+#                                  # (account ravel) holding its key
+```
+
+A key is read from the keychain when the writer opens, never from the
+environment or the config, and is sent only over https or to this machine.
+A `<think>` block or code fence around the answer is taken off; an answer
+that is still not JSON, or was cut off at the server's length limit, fails
+the call. A 429 counts as a usage limit, so every soul waits 30 minutes.
+`ravel` says where the writer runs: on this machine, at a host, or on API
+credits at a host.
+
 **What the reader is shown:**
 
 - Only the soul's own life: what the soul said, what its human said
