@@ -58,6 +58,10 @@ struct Raw {
 struct RawMemory {
     writer: Option<String>,
     model: Option<String>,
+    /// For `openai-compatible`: the server's base URL, up to `/v1`.
+    url: Option<String>,
+    /// For `openai-compatible`: the keychain entry holding the server's key.
+    keychain: Option<String>,
     reword: Option<RawReword>,
 }
 
@@ -111,7 +115,7 @@ impl Reword {
 /// Who writes the souls' memories, and with which model.
 #[derive(Debug, Clone)]
 pub struct MemoryWriter {
-    pub harness: crate::writer::Harness,
+    pub writer: crate::writer::Writer,
     pub model: String,
     pub reword: Reword,
 }
@@ -301,14 +305,44 @@ impl DaemonConfig {
         let memory = match raw.memory.as_ref().and_then(|m| m.writer.as_deref()) {
             None | Some("none") => None,
             Some(w) => {
-                let harness = crate::writer::Harness::parse(w)
-                    .with_context(|| format!("memory.writer in {}", path.display()))?;
-                let model = raw
-                    .memory
-                    .as_ref()
-                    .and_then(|m| m.model.clone())
-                    .filter(|m| !m.trim().is_empty())
-                    .unwrap_or_else(|| harness.default_model().to_string());
+                let m = raw.memory.clone().unwrap_or_default();
+                let named = m.model.clone().filter(|m| !m.trim().is_empty());
+                let (writer, model) = if w.trim() == crate::writer::Writer::OPENAI_COMPATIBLE {
+                    let url = m
+                        .url
+                        .clone()
+                        .filter(|u| !u.trim().is_empty())
+                        .with_context(|| {
+                            format!(
+                                "memory.writer openai-compatible in {} needs memory.url",
+                                path.display()
+                            )
+                        })?;
+                    let model = named.with_context(|| {
+                        format!(
+                            "memory.writer openai-compatible in {} needs memory.model",
+                            path.display()
+                        )
+                    })?;
+                    crate::writer::check_server_url(&url, m.keychain.is_some())
+                        .with_context(|| format!("memory.url in {}", path.display()))?;
+                    let keychain = m.keychain.clone().filter(|k| !k.trim().is_empty());
+                    (
+                        crate::writer::Writer::OpenAiCompatible { url, keychain },
+                        model,
+                    )
+                } else {
+                    let harness = crate::writer::Harness::parse(w)
+                        .with_context(|| format!("memory.writer in {}", path.display()))?;
+                    anyhow::ensure!(
+                        m.url.is_none() && m.keychain.is_none(),
+                        "memory.url and memory.keychain in {} are read only for writer openai-compatible, not {}",
+                        path.display(),
+                        harness.name()
+                    );
+                    let model = named.unwrap_or_else(|| harness.default_model().to_string());
+                    (crate::writer::Writer::Harness(harness), model)
+                };
                 let reword = match raw.memory.as_ref().and_then(|m| m.reword.clone()) {
                     None | Some(RawReword::Flag(false)) => Reword::Off,
                     Some(RawReword::Flag(true)) => Reword::All,
@@ -321,7 +355,7 @@ impl DaemonConfig {
                     ),
                 };
                 Some(MemoryWriter {
-                    harness,
+                    writer,
                     model,
                     reword,
                 })
@@ -441,7 +475,10 @@ mod tests {
         assert_eq!(cfg.warnings.len(), 1, "a retired key is said, not ignored");
         std::fs::write(&p, "memory:\n  writer: claude-code\n").unwrap();
         let m = DaemonConfig::load_from(&p).unwrap().memory.unwrap();
-        assert_eq!(m.harness, crate::writer::Harness::ClaudeCode);
+        assert_eq!(
+            m.writer,
+            crate::writer::Writer::Harness(crate::writer::Harness::ClaudeCode)
+        );
         assert_eq!(m.model, "claude-haiku-5-5");
         std::fs::write(&p, "memory:\n  writer: codex\n  model: gpt-x\n").unwrap();
         assert_eq!(
@@ -460,6 +497,37 @@ mod tests {
         assert_eq!(m.reword, Reword::All);
         std::fs::write(&p, "memory:\n  writer: vim\n").unwrap();
         assert!(DaemonConfig::load_from(&p).is_err());
+    }
+
+    #[test]
+    fn an_openai_compatible_writer_needs_a_url_and_a_model() {
+        let dir = std::env::temp_dir().join("ravel-config-test-openai");
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.toml");
+        std::fs::write(
+            &p,
+            "[memory]\nwriter = \"openai-compatible\"\nurl = \"http://127.0.0.1:8080/v1\"\nmodel = \"some-model\"\n",
+        )
+        .unwrap();
+        let m = DaemonConfig::load_from(&p).unwrap().memory.unwrap();
+        assert_eq!(m.model, "some-model");
+        assert_eq!(m.writer.account(), "on this machine");
+        for bad in [
+            "[memory]\nwriter = \"openai-compatible\"\nmodel = \"m\"\n",
+            "[memory]\nwriter = \"openai-compatible\"\nurl = \"http://127.0.0.1:8080/v1\"\n",
+            "[memory]\nwriter = \"openai-compatible\"\nurl = \"http://example.com/v1\"\nmodel = \"m\"\nkeychain = \"k\"\n",
+            "[memory]\nwriter = \"claude-code\"\nurl = \"http://127.0.0.1:8080/v1\"\n",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(DaemonConfig::load_from(&p).is_err(), "{bad}");
+        }
+        std::fs::write(
+            &p,
+            "[memory]\nwriter = \"openai-compatible\"\nurl = \"https://example.com/v1\"\nmodel = \"m\"\nkeychain = \"k\"\n",
+        )
+        .unwrap();
+        let m = DaemonConfig::load_from(&p).unwrap().memory.unwrap();
+        assert_eq!(m.writer.account(), "on API credits at example.com");
     }
 
     #[test]

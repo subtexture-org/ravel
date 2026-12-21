@@ -30,6 +30,10 @@
 //!             key says which is which. `dump` over the same range is the
 //!             transcript to judge them against. Markdown on stdout.
 //!
+//! `<model>` is a Claude model, written by Claude Code on the subscription, or
+//! `<model>@<url>` for a model on an OpenAI-compatible server, such as
+//! `my-local-model@http://127.0.0.1:8080/v1`.
+//!
 //! `from` and `to` are RFC 3339 prefixes compared as strings ("2026-06-01").
 //! Peers are the souls in ravel's config, as raveld sees them.
 
@@ -39,7 +43,7 @@ use ravel::daemon::memory::soul_name;
 use ravel::memory_extract::Speakers;
 use ravel::memory_log::MemoryLog;
 use ravel::peers::PeerIndex;
-use ravel::writer::ClaudeCode;
+use ravel::writer::{ClaudeCode, Llm, OpenAiCompatible};
 use std::path::PathBuf;
 
 fn speakers(repo: &std::path::Path, cfg: &DaemonConfig) -> Speakers {
@@ -107,7 +111,7 @@ fn main() -> Result<()> {
             if cfg.memory.is_none() {
                 let h = ravel::writer::Harness::ClaudeCode;
                 cfg.memory = Some(ravel::daemon::config::MemoryWriter {
-                    harness: h,
+                    writer: ravel::writer::Writer::Harness(h),
                     model: h.default_model().to_string(),
                     reword: ravel::daemon::config::Reword::Off,
                 });
@@ -219,11 +223,11 @@ fn main() -> Result<()> {
             }
             let sp = speakers(&repo, &cfg);
             let convs = ravel::memory_relive::load(&repo, &sp, &peer_index(&cfg))?;
-            let llm = ClaudeCode::new(model)?;
+            let llm = trial_writer(model)?;
             let r = ravel::memory_relive::relive(
                 &repo,
                 &sp,
-                &llm,
+                llm.as_ref(),
                 &trial,
                 &convs,
                 from,
@@ -280,8 +284,8 @@ fn main() -> Result<()> {
                 _ => bail!("one optional argument after the model: a file of text to add to the merge prompt"),
             };
             let sp = speakers(&repo, &cfg);
-            let llm = ClaudeCode::new(model)?;
-            let r = ravel::memory_relive::rebuild(&llm, &repo, &sp.agent, &MemoryLog::at(out), extra.as_deref())?;
+            let llm = trial_writer(model)?;
+            let r = ravel::memory_relive::rebuild(llm.as_ref(), &repo, &sp.agent, &MemoryLog::at(out), extra.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&r)?);
             if r.stopped.is_some() {
                 std::process::exit(2);
@@ -292,4 +296,13 @@ fn main() -> Result<()> {
         ),
     }
     Ok(())
+}
+
+/// The writer a trial names: `<model>@<url>` is a model on an
+/// OpenAI-compatible server, anything else a Claude model through Claude Code.
+fn trial_writer(model: &str) -> Result<Box<dyn Llm>> {
+    Ok(match model.split_once('@') {
+        Some((m, url)) => Box::new(OpenAiCompatible::new(url, m, None)?),
+        None => Box::new(ClaudeCode::new(model)?),
+    })
 }

@@ -21,7 +21,9 @@
 //! so a run reads on the way the soul lived instead of waking for every
 //! stretch. Without one, every call wakes: correct, and costlier.
 //!
-//! Built: Claude Code. Planned, as stubs that refuse by name: Codex, Gemini
+//! Built: Claude Code, and [`OpenAiCompatible`] for a model server, on this
+//! machine or a hosted API (a writer outside the harness contract: no
+//! subscription, and a key only from the keychain). Planned, as stubs that refuse by name: Codex, Gemini
 //! CLI, Antigravity, Hermes. What each one still needs is said in
 //! [`Harness::plan`], so a stub's refusal is a roadmap, not a dead end.
 
@@ -376,28 +378,7 @@ impl AnthropicApi {
     pub const KEYCHAIN_SERVICE: &'static str = "ravel-anthropic-api-key";
 
     pub fn from_keychain(model: &str) -> Result<Self> {
-        let out = std::process::Command::new("security")
-            .args([
-                "find-generic-password",
-                "-a",
-                "ravel",
-                "-s",
-                Self::KEYCHAIN_SERVICE,
-                "-w",
-            ])
-            .output()
-            .context("running `security` to read the API key")?;
-        anyhow::ensure!(
-            out.status.success(),
-            "no API key in the keychain under account `ravel`, service `{}`",
-            Self::KEYCHAIN_SERVICE
-        );
-        let key: String = String::from_utf8(out.stdout)?.split_whitespace().collect();
-        anyhow::ensure!(
-            !key.is_empty(),
-            "the keychain entry `{}` is empty",
-            Self::KEYCHAIN_SERVICE
-        );
+        let key = keychain_secret(Self::KEYCHAIN_SERVICE)?;
         Ok(AnthropicApi {
             model: model.to_string(),
             key,
@@ -464,6 +445,224 @@ impl Llm for AnthropicApi {
     }
 }
 
+/// What writes the memory: a harness's own command line, or a model server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Writer {
+    Harness(Harness),
+    /// Any server that speaks the OpenAI chat-completions API and holds an
+    /// answer to a JSON schema: llama-server, `mlx_lm.server` or Ollama on
+    /// this machine, or a hosted API such as Gemini's. `keychain` names the
+    /// keychain entry holding its key, for a server that wants one.
+    OpenAiCompatible {
+        url: String,
+        keychain: Option<String>,
+    },
+}
+
+impl Writer {
+    /// The config's name for [`Writer::OpenAiCompatible`].
+    pub const OPENAI_COMPATIBLE: &'static str = "openai-compatible";
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Writer::Harness(h) => h.name(),
+            Writer::OpenAiCompatible { .. } => Self::OPENAI_COMPATIBLE,
+        }
+    }
+
+    /// Whose account pays, said the way `ravel` and /health say it.
+    pub fn account(&self) -> String {
+        match self {
+            Writer::Harness(_) => "on the subscription".into(),
+            Writer::OpenAiCompatible { url, keychain } => {
+                if is_loopback_url(url) {
+                    "on this machine".into()
+                } else if keychain.is_some() {
+                    format!("on API credits at {}", host_of(url))
+                } else {
+                    format!("at {}", host_of(url))
+                }
+            }
+        }
+    }
+
+    /// A writer ready to call, or the reason it cannot be.
+    pub fn open(&self, model: &str) -> Result<Box<dyn Llm>> {
+        match self {
+            Writer::Harness(h) => h.open(model),
+            Writer::OpenAiCompatible { url, keychain } => Ok(Box::new(OpenAiCompatible::new(
+                url,
+                model,
+                keychain.as_deref(),
+            )?)),
+        }
+    }
+}
+
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_string))
+        .unwrap_or_else(|| url.to_string())
+}
+
+/// Whether a URL points at this machine: `localhost` or a loopback address.
+pub fn is_loopback_url(url: &str) -> bool {
+    let Ok(u) = reqwest::Url::parse(url) else {
+        return false;
+    };
+    let Some(h) = u.host_str() else {
+        return false;
+    };
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    h.eq_ignore_ascii_case("localhost")
+        || h.parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Checks a model server's address before anything is sent to it: http or
+/// https, and a key only ever over https or to this machine, so a key never
+/// crosses a network in the clear.
+pub fn check_server_url(url: &str, keyed: bool) -> Result<()> {
+    let u = reqwest::Url::parse(url).with_context(|| format!("{url:?} is not a URL"))?;
+    anyhow::ensure!(
+        matches!(u.scheme(), "http" | "https"),
+        "{url:?}: a model server is reached over http or https"
+    );
+    anyhow::ensure!(
+        !keyed || u.scheme() == "https" || is_loopback_url(url),
+        "{url:?}: a key is sent only over https or to this machine"
+    );
+    Ok(())
+}
+
+/// A secret from the macOS keychain (account `ravel`), held in memory only and
+/// never put in the environment, so no child can inherit it.
+fn keychain_secret(service: &str) -> Result<String> {
+    let out = std::process::Command::new("security")
+        .args(["find-generic-password", "-a", "ravel", "-s", service, "-w"])
+        .output()
+        .context("running `security` to read a key")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "no key in the keychain under account `ravel`, service `{service}`"
+    );
+    let key: String = String::from_utf8(out.stdout)?.split_whitespace().collect();
+    anyhow::ensure!(!key.is_empty(), "the keychain entry `{service}` is empty");
+    Ok(key)
+}
+
+/// A memory writer on any OpenAI-compatible chat server. One-shot: every call
+/// carries its own prompt, with no session kept between calls.
+///
+/// A model that thinks out loud may put a `<think>` block or a code fence
+/// around its JSON; both are taken off before the answer is read. An answer
+/// that is still not JSON, or that the server cut off at its length limit,
+/// is an error, never an empty memory. A 429 is a usage limit, so the daemon
+/// waits instead of retrying at once.
+pub struct OpenAiCompatible {
+    url: String,
+    model: String,
+    key: Option<String>,
+    http: reqwest::blocking::Client,
+}
+
+impl OpenAiCompatible {
+    pub fn new(url: &str, model: &str, keychain: Option<&str>) -> Result<Self> {
+        check_server_url(url, keychain.is_some())?;
+        anyhow::ensure!(
+            !model.trim().is_empty(),
+            "an openai-compatible writer needs a model"
+        );
+        let key = keychain.map(keychain_secret).transpose()?;
+        Ok(OpenAiCompatible {
+            url: format!("{}/chat/completions", url.trim_end_matches('/')),
+            model: model.to_string(),
+            key,
+            // A local model reading a long stretch of turns can take minutes.
+            http: reqwest::blocking::Client::builder()
+                .timeout(std::time::Duration::from_secs(900))
+                .build()?,
+        })
+    }
+}
+
+/// The JSON inside a model's answer: any `<think>` block and code fence taken off.
+fn answer_json(text: &str) -> Result<Value> {
+    let mut t = text.trim();
+    if let Some(end) = t.find("</think>") {
+        if t.starts_with("<think>") {
+            t = t[end + "</think>".len()..].trim();
+        }
+    }
+    if let Some(rest) = t.strip_prefix("```") {
+        let rest = rest.strip_prefix("json").unwrap_or(rest);
+        t = rest.trim().strip_suffix("```").unwrap_or(rest).trim();
+    }
+    serde_json::from_str(t).with_context(|| {
+        let head: String = t.chars().take(200).collect();
+        format!("the model's answer is not JSON: {head:?}")
+    })
+}
+
+impl Llm for OpenAiCompatible {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn json(&self, system: &str, user: &str, schema: &Value) -> Result<(Value, u64, u64)> {
+        let body = serde_json::json!({
+            "model": self.model,
+            "messages": [
+                {"role": "system", "content": system},
+                {"role": "user", "content": user},
+            ],
+            "max_tokens": 8192,
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "answer", "schema": schema},
+            },
+        });
+        let mut req = self.http.post(&self.url).json(&body);
+        if let Some(k) = &self.key {
+            req = req.bearer_auth(k);
+        }
+        let res = req
+            .send()
+            .with_context(|| format!("calling the model server at {}", self.url))?;
+        let status = res.status();
+        let text = res.text().context("reading the model server's answer")?;
+        if status.as_u16() == 429 {
+            anyhow::bail!(
+                "model server usage limit (HTTP 429): {}",
+                text.chars().take(300).collect::<String>()
+            );
+        }
+        anyhow::ensure!(
+            status.is_success(),
+            "model server {status}: {}",
+            text.chars().take(300).collect::<String>()
+        );
+        let v: Value =
+            serde_json::from_str(&text).context("the model server's answer is not JSON")?;
+        let choice = &v["choices"][0];
+        anyhow::ensure!(
+            choice["finish_reason"] != "length",
+            "the model's answer was cut off at the server's length limit"
+        );
+        let content = choice["message"]["content"]
+            .as_str()
+            .ok_or_else(|| anyhow!("the model server's answer has no text: {}", choice))?;
+        let parsed = answer_json(content)?;
+        let u = &v["usage"];
+        Ok((
+            parsed,
+            u["prompt_tokens"].as_u64().unwrap_or(0),
+            u["completion_tokens"].as_u64().unwrap_or(0),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -496,5 +695,104 @@ mod tests {
         ] {
             assert!(!is_usage_limit(&anyhow!("{m}")), "{m}");
         }
+    }
+
+    /// One canned HTTP answer on a local port; returns the base URL and the
+    /// request body the server was sent.
+    fn one_answer(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let (status, body) = (status.to_string(), body.to_string());
+        let h = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = c.read(&mut buf).unwrap();
+                got.extend_from_slice(&buf[..n]);
+                let t = String::from_utf8_lossy(&got).to_string();
+                if let Some(i) = t.find("\r\n\r\n") {
+                    let len = t[..i]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if got.len() >= i + 4 + len {
+                        break;
+                    }
+                }
+            }
+            write!(c, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+            String::from_utf8_lossy(&got).to_string()
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn an_openai_compatible_answer_is_read_through_think_and_fences() {
+        let answer = serde_json::json!({
+            "choices": [{"finish_reason": "stop", "message": {"content": "<think>weighing it</think>\n```json\n{\"notes\": [\"a\"]}\n```"}}],
+            "usage": {"prompt_tokens": 120, "completion_tokens": 7},
+        })
+        .to_string();
+        let (url, h) = one_answer("200 OK", &answer);
+        let w = Writer::OpenAiCompatible {
+            url,
+            keychain: None,
+        };
+        assert_eq!(w.account(), "on this machine");
+        let llm = w.open("local-model").unwrap();
+        let schema = serde_json::json!({"type": "object"});
+        let (v, i, o) = llm.json("sys", "user", &schema).unwrap();
+        assert_eq!(v, serde_json::json!({"notes": ["a"]}));
+        assert_eq!((i, o), (120, 7));
+        let sent = h.join().unwrap();
+        assert!(
+            sent.contains("\"json_schema\"") && sent.contains("local-model"),
+            "{sent}"
+        );
+        assert!(
+            !sent.to_lowercase().contains("authorization"),
+            "no key without a keychain entry"
+        );
+    }
+
+    #[test]
+    fn a_429_is_a_usage_limit_and_a_cut_off_or_bad_answer_is_an_error() {
+        let (url, h) = one_answer("429 Too Many Requests", "{\"error\": \"quota\"}");
+        let llm = OpenAiCompatible::new(&url, "m", None).unwrap();
+        let e = llm.json("s", "u", &serde_json::json!({})).unwrap_err();
+        assert!(is_usage_limit(&e), "{e:#}");
+        h.join().unwrap();
+        for content in ["{\"notes\": [", "no json here"] {
+            let finish = if content.starts_with('{') {
+                "length"
+            } else {
+                "stop"
+            };
+            let answer = serde_json::json!({"choices": [{"finish_reason": finish, "message": {"content": content}}]}).to_string();
+            let (url, h) = one_answer("200 OK", &answer);
+            let llm = OpenAiCompatible::new(&url, "m", None).unwrap();
+            let e = llm.json("s", "u", &serde_json::json!({})).unwrap_err();
+            assert!(!is_usage_limit(&e), "{e:#}");
+            h.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_key_goes_only_over_https_or_to_this_machine() {
+        assert!(is_loopback_url("http://localhost:8080/v1"));
+        assert!(is_loopback_url("http://127.0.0.2:8080/v1"));
+        assert!(is_loopback_url("http://[::1]:8080/v1"));
+        assert!(!is_loopback_url("http://192.168.1.4:8080/v1"));
+        assert!(check_server_url("http://192.168.1.4:8080/v1", false).is_ok());
+        assert!(check_server_url("http://192.168.1.4:8080/v1", true).is_err());
+        assert!(check_server_url("https://example.com/v1", true).is_ok());
+        assert!(check_server_url("http://127.0.0.1:8080/v1", true).is_ok());
+        assert!(check_server_url("ftp://example.com/v1", false).is_err());
     }
 }

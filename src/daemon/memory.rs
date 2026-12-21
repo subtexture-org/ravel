@@ -84,9 +84,10 @@ impl Daemon {
         };
         let st = self.memory.lock().unwrap();
         let base = format!(
-            "written by {} ({}) on the subscription, every {} min",
-            w.harness.name(),
+            "written by {} ({}) {}, every {} min",
+            w.writer.name(),
             w.model,
+            w.writer.account(),
             MEMORY_INTERVAL.as_secs() / 60
         );
         match (&st.paused_until, &st.writing) {
@@ -237,7 +238,7 @@ impl Daemon {
         self.memory.lock().unwrap().writing = Some(id.to_string());
         let (path, sp2, w2, d) = (soul.path.clone(), sp.clone(), w.clone(), self.clone());
         let res = tokio::task::spawn_blocking(move || -> Result<memory_relive::ReliveReport> {
-            let llm = w2.harness.open(&w2.model)?;
+            let llm = w2.writer.open(&w2.model)?;
             let log_ = MemoryLog::for_soul(&path);
             let mut r = memory_relive::relive(
                 &path,
@@ -355,7 +356,7 @@ impl Daemon {
         self.memory.lock().unwrap().writing = Some(id.to_string());
         let res = tokio::task::spawn_blocking(move || -> Result<memory_relive::ReliveReport> {
             let log_ = MemoryLog::for_soul(&path);
-            let llm = w2.harness.open(&w2.model)?;
+            let llm = w2.writer.open(&w2.model)?;
             let r =
                 memory_relive::reword(llm.as_ref(), &path, &name, &log_, REWORD_CALLS, &d.stopping);
             llm.reset();
