@@ -324,7 +324,7 @@ impl DaemonConfig {
                             path.display()
                         )
                     })?;
-                    crate::writer::check_server_url(&url, m.keychain.is_some())
+                    crate::writer::check_server_url(&url)
                         .with_context(|| format!("memory.url in {}", path.display()))?;
                     let keychain = m.keychain.clone().filter(|k| !k.trim().is_empty());
                     (

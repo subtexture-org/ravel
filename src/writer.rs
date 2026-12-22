@@ -129,20 +129,34 @@ impl Harness {
     }
 }
 
-/// The harness said the account is out of its allowance for now: Claude
-/// Code's five-hour or weekly limit. Every later call fails the same way until
-/// the limit resets, so the caller stops and waits instead of retrying.
+/// The account is out of its allowance for now: a subscription's five-hour
+/// or weekly limit, or a server's quota. Every later call fails the same way
+/// until it resets, so the caller stops and waits instead of retrying.
 ///
-/// Matched loosely, because the wording has changed between Claude Code
-/// versions ("Claude AI usage limit reached|<epoch>", "You've hit your
-/// limit · resets 3pm") and no copy of the current one is at hand to test
-/// against.
-pub fn is_usage_limit(e: &anyhow::Error) -> bool {
-    is_usage_limit_text(&format!("{e:#}"))
+/// Each writer raises it itself, from its harness's own failure, so the
+/// words of a model's answer can never be read as a limit.
+#[derive(Debug)]
+pub struct UsageLimit(pub String);
+
+impl std::fmt::Display for UsageLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "usage limit: {}", self.0)
+    }
 }
 
-/// [`is_usage_limit`], on a failure already said in words.
-pub fn is_usage_limit_text(m: &str) -> bool {
+impl std::error::Error for UsageLimit {}
+
+/// Whether a writer raised [`UsageLimit`] anywhere in this error's chain.
+pub fn is_usage_limit(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<UsageLimit>())
+}
+
+/// A harness's own failure text that says it is out of allowance. Read only
+/// from what the harness itself printed as its failure, never from a model's
+/// answer. Matched loosely, because the wording has changed between versions
+/// ("Claude AI usage limit reached|<epoch>", "You've hit your limit · resets
+/// 3pm") and no copy of the current one is at hand to test against.
+fn is_usage_limit_text(m: &str) -> bool {
     let m = m.to_lowercase();
     m.contains("usage limit")
         || m.contains("hit your limit")
@@ -174,13 +188,39 @@ pub struct Antigravity {
 
 impl Antigravity {
     pub fn new(model: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join("ravel-antigravity");
-        std::fs::create_dir_all(&dir)?;
+        let dir = private_dir("ravel-antigravity")?;
         Ok(Antigravity {
             model: model.to_string(),
             dir,
         })
     }
+}
+
+/// Delete one writer call's conversation from the user's Antigravity history.
+/// agy saves every `-p` call as a conversation, with no flag to skip it; left
+/// there, each would keep the soul's turns outside the soul. A failed delete
+/// is said on stderr and does not fail the call.
+fn forget_agy_conversation(id: &str) {
+    // `clean` with no id matches by age and size instead, so only ever pass
+    // one well-formed id.
+    if cfg!(test) || !is_conversation_id(id) {
+        return;
+    }
+    let ok = std::process::Command::new("agy")
+        .args(["conversations", "clean", "-y", id])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ok {
+        eprintln!("ravel: could not delete Antigravity conversation {id} after a writer call");
+    }
+}
+
+/// A conversation id as agy prints it: a UUID's letters, digits and dashes.
+fn is_conversation_id(id: &str) -> bool {
+    (8..=64).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// The answer and the tokens in an `agy -p --output-format json` result.
@@ -191,8 +231,11 @@ fn agy_answer(stdout: &str) -> Result<(Value, u64, u64)> {
             stdout.chars().take(300).collect::<String>()
         )
     })?;
+    if let Some(id) = r["conversation_id"].as_str() {
+        forget_agy_conversation(id);
+    }
     if r["status"] != "SUCCESS" {
-        anyhow::bail!(
+        let why = format!(
             "agy -p failed ({}): {}",
             r["status"].as_str().unwrap_or("no status"),
             r["response"]
@@ -203,6 +246,10 @@ fn agy_answer(stdout: &str) -> Result<(Value, u64, u64)> {
                 .take(500)
                 .collect::<String>()
         );
+        if is_usage_limit_text(&why) {
+            return Err(UsageLimit(why).into());
+        }
+        anyhow::bail!(why);
     }
     let so = match r.get("structured_output") {
         Some(v) if !v.is_null() => v.clone(),
@@ -218,8 +265,9 @@ fn agy_answer(stdout: &str) -> Result<(Value, u64, u64)> {
     };
     let u = &r["usage"];
     let input = u["input_tokens"].as_u64().unwrap_or(0);
-    let output =
-        u["output_tokens"].as_u64().unwrap_or(0) + u["thinking_tokens"].as_u64().unwrap_or(0);
+    // total_tokens is input + output on real replies, so output_tokens
+    // already holds the thinking; adding thinking_tokens would count it twice.
+    let output = u["output_tokens"].as_u64().unwrap_or(0);
     Ok((so, input, output))
 }
 
@@ -296,8 +344,7 @@ struct Sess {
 
 impl ClaudeCode {
     pub fn new(model: &str) -> Result<Self> {
-        let dir = std::env::temp_dir().join("ravel-claude-code");
-        std::fs::create_dir_all(&dir)?;
+        let dir = private_dir("ravel-claude-code")?;
         Ok(ClaudeCode {
             model: model.to_string(),
             dir,
@@ -310,6 +357,24 @@ impl ClaudeCode {
         self.session = Some(std::sync::Mutex::new(Sess::default()));
         self
     }
+}
+
+/// An empty working directory for a writer, under the user's own cache and
+/// readable by the user alone. A harness reads instruction files
+/// (`CLAUDE.md`, `GEMINI.md`, `AGENTS.md`) from its working directory into
+/// the prompt, so the directory must be one no other user can create first or
+/// write into, which a fixed name under a shared `/tmp` is not.
+fn private_dir(name: &str) -> Result<PathBuf> {
+    let home = std::env::var_os("HOME").ok_or_else(|| anyhow!("HOME is not set"))?;
+    let dir = PathBuf::from(home).join(".cache/ravel").join(name);
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("make {} private", dir.display()))?;
+    }
+    Ok(dir)
 }
 
 /// A fresh v4-shaped UUID, from the clock and a counter (no uuid crate).
@@ -392,6 +457,14 @@ impl Llm for ClaudeCode {
             .write_all(user.as_bytes())?;
         let out = child.wait_with_output()?;
         let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if serde_json::from_str::<Value>(&stdout).is_err() && is_usage_limit_text(&stderr) {
+            return Err(UsageLimit(format!(
+                "claude -p: {}",
+                stderr.chars().take(500).collect::<String>()
+            ))
+            .into());
+        }
         let v: Value = serde_json::from_str(&stdout).with_context(|| {
             format!(
                 "claude -p printed no JSON (exit {}): {}{}",
@@ -408,7 +481,7 @@ impl Llm for ClaudeCode {
             other => other.clone(),
         };
         if r["is_error"].as_bool().unwrap_or(true) {
-            anyhow::bail!(
+            let why = format!(
                 "claude -p failed: {}",
                 r["result"]
                     .as_str()
@@ -417,6 +490,10 @@ impl Llm for ClaudeCode {
                     .take(500)
                     .collect::<String>()
             );
+            if is_usage_limit_text(&why) {
+                return Err(UsageLimit(why).into());
+            }
+            anyhow::bail!(why);
         }
         // The session's opening record says which credential it used.
         let key_source = match &v {
@@ -647,18 +724,14 @@ pub fn is_loopback_url(url: &str) -> bool {
             .is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Checks a model server's address before anything is sent to it: http or
-/// https, and a key only ever over https or to this machine, so a key never
-/// crosses a network in the clear.
-pub fn check_server_url(url: &str, keyed: bool) -> Result<()> {
+/// Checks a model server's address before anything is sent to it: https, or
+/// plain http only to this machine. A soul's turns and any key never cross a
+/// network in the clear.
+pub fn check_server_url(url: &str) -> Result<()> {
     let u = reqwest::Url::parse(url).with_context(|| format!("{url:?} is not a URL"))?;
     anyhow::ensure!(
-        matches!(u.scheme(), "http" | "https"),
-        "{url:?}: a model server is reached over http or https"
-    );
-    anyhow::ensure!(
-        !keyed || u.scheme() == "https" || is_loopback_url(url),
-        "{url:?}: a key is sent only over https or to this machine"
+        u.scheme() == "https" || (u.scheme() == "http" && is_loopback_url(url)),
+        "{url:?}: a model server is reached over https, or over http only on this machine"
     );
     Ok(())
 }
@@ -669,7 +742,7 @@ fn keychain_secret(service: &str) -> Result<String> {
     let out = std::process::Command::new("security")
         .args(["find-generic-password", "-a", "ravel", "-s", service, "-w"])
         .output()
-        .context("running `security` to read a key")?;
+        .context("running `security` to read a key (the keychain is macOS only)")?;
     anyhow::ensure!(
         out.status.success(),
         "no key in the keychain under account `ravel`, service `{service}`"
@@ -685,8 +758,11 @@ fn keychain_secret(service: &str) -> Result<String> {
 /// A model that thinks out loud may put a `<think>` block or a code fence
 /// around its JSON; both are taken off before the answer is read. An answer
 /// that is still not JSON, or that the server cut off at its length limit,
-/// is an error, never an empty memory. A 429 is a usage limit, so the daemon
-/// waits instead of retrying at once.
+/// is an error, never an empty memory. The schema is sent as a hint, not
+/// strict, since many servers do not support strict; the caller checks the
+/// fields it reads. A 429 that says a quota is spent, or asks to wait more
+/// than [`QUOTA_WAIT`], is a [`UsageLimit`]; any other 429 and every 5xx is a
+/// passing failure the caller retries; any other 4xx is refused.
 pub struct OpenAiCompatible {
     url: String,
     model: String,
@@ -696,7 +772,7 @@ pub struct OpenAiCompatible {
 
 impl OpenAiCompatible {
     pub fn new(url: &str, model: &str, keychain: Option<&str>) -> Result<Self> {
-        check_server_url(url, keychain.is_some())?;
+        check_server_url(url)?;
         anyhow::ensure!(
             !model.trim().is_empty(),
             "an openai-compatible writer needs a model"
@@ -707,11 +783,27 @@ impl OpenAiCompatible {
             model: model.to_string(),
             key,
             // A local model reading a long stretch of turns can take minutes.
+            // A redirect is never followed, so the turns and the key go only
+            // to the address configured.
             http: reqwest::blocking::Client::builder()
                 .timeout(std::time::Duration::from_secs(900))
+                .redirect(reqwest::redirect::Policy::none())
                 .build()?,
         })
     }
+}
+
+/// A 429 asking to wait longer than this is a spent quota, not a rate limit.
+pub const QUOTA_WAIT: u64 = 300;
+
+/// Whether a 429 means a spent quota (wait for the reset) rather than a
+/// passing rate limit (retry soon): the server says so, or asks for a long wait.
+fn quota_spent(body: &str, retry_after: Option<u64>) -> bool {
+    let b = body.to_lowercase();
+    retry_after.is_some_and(|s| s > QUOTA_WAIT)
+        || b.contains("insufficient_quota")
+        || b.contains("quota")
+        || b.contains("resource_exhausted")
 }
 
 /// The JSON inside a model's answer: any `<think>` block and code fence taken off.
@@ -758,24 +850,30 @@ impl Llm for OpenAiCompatible {
             .send()
             .with_context(|| format!("calling the model server at {}", self.url))?;
         let status = res.status();
+        let retry_after = res
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok());
         let text = res.text().context("reading the model server's answer")?;
-        if status.as_u16() == 429 {
-            anyhow::bail!(
-                "model server usage limit (HTTP 429): {}",
-                text.chars().take(300).collect::<String>()
-            );
+        if !status.is_success() {
+            let head: String = text.chars().take(300).collect();
+            let why = match retry_after {
+                Some(s) => format!("model server {status}, retry after {s}s: {head}"),
+                None => format!("model server {status}: {head}"),
+            };
+            if status.as_u16() == 429 && quota_spent(&text, retry_after) {
+                return Err(UsageLimit(why).into());
+            }
+            anyhow::bail!(why);
         }
-        anyhow::ensure!(
-            status.is_success(),
-            "model server {status}: {}",
-            text.chars().take(300).collect::<String>()
-        );
         let v: Value =
             serde_json::from_str(&text).context("the model server's answer is not JSON")?;
         let choice = &v["choices"][0];
         anyhow::ensure!(
             choice["finish_reason"] != "length",
-            "the model's answer was cut off at the server's length limit"
+            "the model's answer was cut off at the server's length limit; raise the \
+             server's limit or use a model that does not think out loud"
         );
         let content = choice["message"]["content"]
             .as_str()
@@ -812,7 +910,7 @@ mod tests {
         let ok = r#"{"conversation_id":"c","status":"SUCCESS","response":"- a\n{\"n\":\"a\"}","structured_output":{"n":"a"},"usage":{"input_tokens":100,"output_tokens":7,"thinking_tokens":3,"cache_read_tokens":40,"total_tokens":107}}"#;
         let (v, i, o) = agy_answer(ok).unwrap();
         assert_eq!(v["n"], "a");
-        assert_eq!((i, o), (100, 10));
+        assert_eq!((i, o), (100, 7), "thinking is already inside output_tokens");
         let none = r#"{"status":"SUCCESS","response":"I could not do that.","usage":{}}"#;
         let e = agy_answer(none).unwrap_err();
         assert!(format!("{e}").contains("I could not do that."), "{e}");
@@ -820,6 +918,18 @@ mod tests {
         let e = agy_answer(failed).unwrap_err();
         assert!(is_usage_limit(&e), "{e}");
         assert!(agy_answer("not json").is_err());
+        assert!(is_conversation_id("038c6408-5625-4bb6-9224-24cf9846ef03"));
+        for bad in [
+            "",
+            "-y",
+            "c",
+            "a b",
+            "../x",
+            "--older-than",
+            "--keep-recent",
+        ] {
+            assert!(!is_conversation_id(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -829,14 +939,21 @@ mod tests {
             "claude -p failed: You've hit your limit · resets 3pm (America/Los_Angeles)",
             "claude -p failed: 5-hour limit reached ∙ resets 11pm",
         ] {
-            assert!(is_usage_limit(&anyhow!("{m}")), "{m}");
+            assert!(is_usage_limit_text(m), "{m}");
         }
         for m in [
             "claude -p returned no structured output; it said: \"done\"",
             "claude -p failed: API Error: Haiku 5.5 can't help with this.",
         ] {
-            assert!(!is_usage_limit(&anyhow!("{m}")), "{m}");
+            assert!(!is_usage_limit_text(m), "{m}");
         }
+        // Words alone never make a limit: only a writer raising UsageLimit does.
+        assert!(!is_usage_limit(&anyhow!(
+            "You've hit your limit · resets 3pm"
+        )));
+        assert!(is_usage_limit(
+            &anyhow::Error::from(UsageLimit("x".into())).context("merge #3")
+        ));
     }
 
     /// One canned HTTP answer on a local port; returns the base URL and the
@@ -904,13 +1021,29 @@ mod tests {
     }
 
     #[test]
-    fn a_429_is_a_usage_limit_and_a_cut_off_or_bad_answer_is_an_error() {
+    fn a_spent_quota_is_a_usage_limit_and_everything_else_is_an_error() {
         let (url, h) = one_answer("429 Too Many Requests", "{\"error\": \"quota\"}");
         let llm = OpenAiCompatible::new(&url, "m", None).unwrap();
         let e = llm.json("s", "u", &serde_json::json!({})).unwrap_err();
         assert!(is_usage_limit(&e), "{e:#}");
         h.join().unwrap();
-        for content in ["{\"notes\": [", "no json here"] {
+        for (status, body) in [
+            ("429 Too Many Requests", "{\"error\": \"slow down\"}"),
+            ("503 Service Unavailable", "{\"error\": \"loading model\"}"),
+        ] {
+            let (url, h) = one_answer(status, body);
+            let llm = OpenAiCompatible::new(&url, "m", None).unwrap();
+            let e = llm.json("s", "u", &serde_json::json!({})).unwrap_err();
+            assert!(!is_usage_limit(&e), "a passing failure, retried: {e:#}");
+            h.join().unwrap();
+        }
+        assert!(quota_spent("", Some(QUOTA_WAIT + 1)));
+        assert!(!quota_spent("", Some(30)));
+        for content in [
+            "{\"notes\": [",
+            "no json here",
+            "You've hit your limit · resets 3pm",
+        ] {
             let finish = if content.starts_with('{') {
                 "length"
             } else {
@@ -926,15 +1059,14 @@ mod tests {
     }
 
     #[test]
-    fn a_key_goes_only_over_https_or_to_this_machine() {
+    fn turns_and_keys_go_only_over_https_or_to_this_machine() {
         assert!(is_loopback_url("http://localhost:8080/v1"));
         assert!(is_loopback_url("http://127.0.0.2:8080/v1"));
         assert!(is_loopback_url("http://[::1]:8080/v1"));
         assert!(!is_loopback_url("http://192.168.1.4:8080/v1"));
-        assert!(check_server_url("http://192.168.1.4:8080/v1", false).is_ok());
-        assert!(check_server_url("http://192.168.1.4:8080/v1", true).is_err());
-        assert!(check_server_url("https://example.com/v1", true).is_ok());
-        assert!(check_server_url("http://127.0.0.1:8080/v1", true).is_ok());
-        assert!(check_server_url("ftp://example.com/v1", false).is_err());
+        assert!(check_server_url("http://192.168.1.4:8080/v1").is_err());
+        assert!(check_server_url("https://example.com/v1").is_ok());
+        assert!(check_server_url("http://127.0.0.1:8080/v1").is_ok());
+        assert!(check_server_url("ftp://example.com/v1").is_err());
     }
 }
