@@ -21,10 +21,12 @@
 //! so a run reads on the way the soul lived instead of waking for every
 //! stretch. Without one, every call wakes: correct, and costlier.
 //!
-//! Built: Claude Code, and [`OpenAiCompatible`] for a model server, on this
+//! Built: Claude Code; Antigravity (`agy`), which meets the contract except
+//! that MCP servers in the user's own Antigravity config still load (see
+//! [`Antigravity`]); and [`OpenAiCompatible`] for a model server, on this
 //! machine or a hosted API (a writer outside the harness contract: no
-//! subscription, and a key only from the keychain). Planned, as stubs that refuse by name: Codex, Gemini
-//! CLI, Antigravity, Hermes. What each one still needs is said in
+//! subscription, and a key only from the keychain). Planned, as stubs that
+//! refuse by name: Codex, Gemini CLI, Hermes. What each one still needs is said in
 //! [`Harness::plan`], so a stub's refusal is a roadmap, not a dead end.
 
 use anyhow::{anyhow, Context, Result};
@@ -94,12 +96,15 @@ impl Harness {
         match self {
             // Haiku, per goodlux: it relives a soul's memory cleanly.
             Harness::ClaudeCode => "claude-haiku-5-5",
+            // The small Gemini model at low effort: the same role as Haiku
+            // with thinking off.
+            Harness::Antigravity => "gemini-helium-low",
             _ => "",
         }
     }
 
     pub fn built(self) -> bool {
-        self == Harness::ClaudeCode
+        matches!(self, Harness::ClaudeCode | Harness::Antigravity)
     }
 
     /// What this harness still needs before it can write, against the writer
@@ -108,8 +113,8 @@ impl Harness {
         match self {
             Harness::ClaudeCode => "built: `claude -p` with --json-schema, no tools, no settings, an empty working directory, sessions resumed by id and deleted after",
             Harness::Codex => "not built. Needs: `codex exec` (its non-interactive mode) answering to a JSON schema on the ChatGPT login, with tools and sandbox writes off, and its sessions kept out of the transcripts ravel reads. To check: the exact flags, and how it reports a usage limit.",
-            Harness::Gemini => "not built. Needs: Gemini CLI in non-interactive mode (`gemini -p`) with JSON output, on the Google login, tools off, run outside any project. To check: whether it holds output to a schema, and whether it can resume a session by id.",
-            Harness::Antigravity => "not built. Needs: a headless, one-shot way to prompt Antigravity on the user's login; none is known yet. Until there is one, an Antigravity soul's memory can be written by another harness the user has.",
+            Harness::Gemini => "not built, and not buildable on a personal Google login: Gemini CLI refuses it and points to Antigravity. Use writer = \"antigravity\".",
+            Harness::Antigravity => "built: `agy -p` with --json-schema, slash commands off, sandboxed terminal, an empty working directory, on the user's Antigravity login. MCP servers in the user's Antigravity config still load, and each call waits for them to connect.",
             Harness::Hermes => "not built. Needs: Hermes Agent's one-shot command-line mode answering in JSON, on whatever model login the user configured for it, with its tools and memory off so it does not write its own notes. To check: the exact flags.",
         }
     }
@@ -118,6 +123,7 @@ impl Harness {
     pub fn open(self, model: &str) -> Result<Box<dyn Llm>> {
         match self {
             Harness::ClaudeCode => Ok(Box::new(ClaudeCode::new(model)?.in_session())),
+            Harness::Antigravity => Ok(Box::new(Antigravity::new(model)?)),
             other => anyhow::bail!("memory writer {}: {}", other.name(), other.plan()),
         }
     }
@@ -143,6 +149,127 @@ pub fn is_usage_limit_text(m: &str) -> bool {
         || m.contains("hit your session limit")
         || m.contains("hit your weekly limit")
         || (m.contains("limit") && m.contains("resets"))
+        || m.contains("resource_exhausted")
+        || m.contains("quota exceeded")
+        || m.contains("exhausted your quota")
+}
+
+/// Gemini through Antigravity's print mode (`agy -p`), on the user's
+/// Antigravity login: no API key, nothing billed per call.
+///
+/// Antigravity has no flag for a system prompt, so the system text opens the
+/// prompt. Each call runs in an empty directory with slash commands and
+/// skills off and the terminal sandboxed, and answers to the schema. One-shot:
+/// every call is its own conversation. Antigravity keeps those under its own
+/// app-data folder, outside every soul's transcript folder; ravel never reads
+/// them as a soul's, because their workspace is the empty directory.
+///
+/// Not off: MCP servers in the user's Antigravity config. Print mode loads
+/// them and waits for each to connect, so one unreachable server adds its
+/// connect timeout to every call.
+pub struct Antigravity {
+    model: String,
+    dir: PathBuf,
+}
+
+impl Antigravity {
+    pub fn new(model: &str) -> Result<Self> {
+        let dir = std::env::temp_dir().join("ravel-antigravity");
+        std::fs::create_dir_all(&dir)?;
+        Ok(Antigravity {
+            model: model.to_string(),
+            dir,
+        })
+    }
+}
+
+/// The answer and the tokens in an `agy -p --output-format json` result.
+fn agy_answer(stdout: &str) -> Result<(Value, u64, u64)> {
+    let r: Value = serde_json::from_str(stdout.trim()).with_context(|| {
+        format!(
+            "agy -p printed no JSON: {}",
+            stdout.chars().take(300).collect::<String>()
+        )
+    })?;
+    if r["status"] != "SUCCESS" {
+        anyhow::bail!(
+            "agy -p failed ({}): {}",
+            r["status"].as_str().unwrap_or("no status"),
+            r["response"]
+                .as_str()
+                .or(r["error"].as_str())
+                .unwrap_or(&r.to_string())
+                .chars()
+                .take(500)
+                .collect::<String>()
+        );
+    }
+    let so = match r.get("structured_output") {
+        Some(v) if !v.is_null() => v.clone(),
+        _ => anyhow::bail!(
+            "agy -p returned no structured output; it said: {:?}",
+            r["response"]
+                .as_str()
+                .unwrap_or("")
+                .chars()
+                .take(300)
+                .collect::<String>()
+        ),
+    };
+    let u = &r["usage"];
+    let input = u["input_tokens"].as_u64().unwrap_or(0);
+    let output =
+        u["output_tokens"].as_u64().unwrap_or(0) + u["thinking_tokens"].as_u64().unwrap_or(0);
+    Ok((so, input, output))
+}
+
+impl Llm for Antigravity {
+    fn model(&self) -> &str {
+        &self.model
+    }
+
+    fn json(&self, system: &str, user: &str, schema: &Value) -> Result<(Value, u64, u64)> {
+        use std::process::{Command, Stdio};
+        // The prompt rides on the flag itself: `-p <text>` would take the
+        // next flag as the prompt.
+        let out = Command::new("agy")
+            .current_dir(&self.dir)
+            .env_remove("GEMINI_API_KEY")
+            .env_remove("GOOGLE_API_KEY")
+            .args([
+                "--model",
+                &self.model,
+                "--disable-slash-commands",
+                "--sandbox",
+            ])
+            .args([
+                "--output-format",
+                "json",
+                "--json-schema",
+                &schema.to_string(),
+            ])
+            .arg(format!("-p={system}\n\n{user}"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .context("run agy (Antigravity) — is it installed and logged in?")?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        agy_answer(&stdout).with_context(|| {
+            format!(
+                "agy exit {}: {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+                    .lines()
+                    .filter(|l| !l.contains("setpgid"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            )
+        })
+    }
 }
 
 /// Claude through Claude Code's print mode, on the user's subscription: no
@@ -678,6 +805,21 @@ mod tests {
             }
         }
         assert!(Harness::parse("vim").is_err());
+    }
+
+    #[test]
+    fn an_agy_result_gives_its_structured_answer_and_tokens() {
+        let ok = r#"{"conversation_id":"c","status":"SUCCESS","response":"- a\n{\"n\":\"a\"}","structured_output":{"n":"a"},"usage":{"input_tokens":100,"output_tokens":7,"thinking_tokens":3,"cache_read_tokens":40,"total_tokens":107}}"#;
+        let (v, i, o) = agy_answer(ok).unwrap();
+        assert_eq!(v["n"], "a");
+        assert_eq!((i, o), (100, 10));
+        let none = r#"{"status":"SUCCESS","response":"I could not do that.","usage":{}}"#;
+        let e = agy_answer(none).unwrap_err();
+        assert!(format!("{e}").contains("I could not do that."), "{e}");
+        let failed = r#"{"status":"ERROR","response":"RESOURCE_EXHAUSTED: quota"}"#;
+        let e = agy_answer(failed).unwrap_err();
+        assert!(is_usage_limit(&e), "{e}");
+        assert!(agy_answer("not json").is_err());
     }
 
     #[test]
