@@ -304,9 +304,24 @@ reports its usage limit, every soul waits 30 minutes, and `ravel` says so.
 **Writers.** ravel does not need Claude. Any harness whose command line can
 answer one prompt with structured output, on the user's own login, with no
 tools, and without saving its session where ravel reads transcripts, can be a
-writer. Claude Code is built. Codex, Gemini CLI, Antigravity and Hermes are
-named in the config and refuse with what each one still needs
+writer. Claude Code and Antigravity are built. Codex, Gemini CLI and Hermes
+are named in the config and refuse with what each one still needs
 (`src/writer.rs`).
+
+**Antigravity.** `writer = "antigravity"` writes with Gemini through
+Antigravity's `agy -p`, on your Antigravity login. The default model is
+`gemini-helium-low`; `agy models` lists the others.
+
+```toml
+[memory]
+writer = "antigravity"
+model = "gemini-helium-low"   # optional; this is the default
+```
+
+Antigravity has no flag to switch off MCP servers, so the ones in your own
+Antigravity config load for every call, and a server that does not answer
+adds its connect timeout (about two minutes) to each one. `agy mcp list`
+shows them.
 
 **A model server.** `writer = "openai-compatible"` sends each prompt to any
 server that speaks the OpenAI chat API and holds an answer to a JSON schema:

@@ -32,7 +32,8 @@
 //!
 //! `<model>` is a Claude model, written by Claude Code on the subscription, or
 //! `<model>@<url>` for a model on an OpenAI-compatible server, such as
-//! `my-local-model@http://127.0.0.1:8080/v1`.
+//! `my-local-model@http://127.0.0.1:8080/v1`, or `agy:<model>` for a Gemini
+//! model through Antigravity, such as `agy:gemini-helium-low`.
 //!
 //! `from` and `to` are RFC 3339 prefixes compared as strings ("2026-06-01").
 //! Peers are the souls in ravel's config, as raveld sees them.
@@ -298,9 +299,13 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-/// The writer a trial names: `<model>@<url>` is a model on an
-/// OpenAI-compatible server, anything else a Claude model through Claude Code.
+/// The writer a trial names: `agy:<model>` is a model through Antigravity,
+/// `<model>@<url>` a model on an OpenAI-compatible server, anything else a
+/// Claude model through Claude Code.
 fn trial_writer(model: &str) -> Result<Box<dyn Llm>> {
+    if let Some(m) = model.strip_prefix("agy:") {
+        return Ok(Box::new(ravel::writer::Antigravity::new(m)?));
+    }
     Ok(match model.split_once('@') {
         Some((m, url)) => Box::new(OpenAiCompatible::new(url, m, None)?),
         None => Box::new(ClaudeCode::new(model)?),
