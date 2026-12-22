@@ -321,7 +321,9 @@ model = "gemini-helium-low"   # optional; this is the default
 Antigravity has no flag to switch off MCP servers, so the ones in your own
 Antigravity config load for every call, and a server that does not answer
 adds its connect timeout (about two minutes) to each one. `agy mcp list`
-shows them.
+shows them. agy saves every call as a conversation in your Antigravity
+history; ravel deletes each one (`agy conversations clean`) as soon as its
+answer is read, so no soul's turns are kept there.
 
 **A model server.** `writer = "openai-compatible"` sends each prompt to any
 server that speaks the OpenAI chat API and holds an answer to a JSON schema:
@@ -337,11 +339,16 @@ model = "my-local-model"           # the name the server knows it by
 #                                  # (account ravel) holding its key
 ```
 
-A key is read from the keychain when the writer opens, never from the
-environment or the config, and is sent only over https or to this machine.
-A `<think>` block or code fence around the answer is taken off; an answer
-that is still not JSON, or was cut off at the server's length limit, fails
-the call. A 429 counts as a usage limit, so every soul waits 30 minutes.
+The server is reached over https, or over plain http only on this
+machine, so a soul's turns never cross a network in the clear; redirects
+are not followed. A key is read from the macOS keychain when the writer
+opens, never from the environment or the config. A `<think>` block or code
+fence around the answer is taken off; an answer that is still not JSON, or
+was cut off at the server's length limit, fails the call (a model that
+thinks out loud can spend the whole limit thinking). A 429 that says a
+quota is spent, or asks to wait more than five minutes, is a usage limit,
+so every soul waits 30 minutes; any other 429 and a 5xx (a server still
+loading its model, or busy) is retried.
 `ravel` says where the writer runs: on this machine, at a host, or on API
 credits at a host.
 

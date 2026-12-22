@@ -256,6 +256,7 @@ impl Daemon {
                 let fixed = memory_relive::repair(llm.as_ref(), &path, &sp2.agent, &log_)?;
                 r.merges += fixed.merges;
                 r.stopped = fixed.stopped;
+                r.limited = fixed.limited;
             }
             Ok(r)
         })
@@ -274,7 +275,7 @@ impl Daemon {
             r.notes, r.merges, r.turns
         );
         match &r.stopped {
-            Some(why) if crate::writer::is_usage_limit_text(why) => {
+            Some(why) if r.limited => {
                 self.mark(id);
                 let until = Utc::now() + LIMIT_PAUSE;
                 {
@@ -372,7 +373,7 @@ impl Daemon {
             left - r.merges
         );
         match &r.stopped {
-            Some(why) if crate::writer::is_usage_limit_text(why) => {
+            Some(why) if r.limited => {
                 let mut m = self.memory.lock().unwrap();
                 m.paused_until = Some(Utc::now() + LIMIT_PAUSE);
                 m.paused_why = Some(why.clone());

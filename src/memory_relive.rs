@@ -193,7 +193,7 @@ pub fn renote_parallel(
         all.iter().map(|st| (st.turn.id.as_str(), st)).collect();
     let r = std::sync::Mutex::new(ReliveReport::default());
     let next = AtomicUsize::new(0);
-    let failed = std::sync::Mutex::new(None::<String>);
+    let failed = std::sync::Mutex::new(None::<(String, bool)>);
     std::thread::scope(|s| {
         for _ in 0..workers.max(1).min(todo.len().max(1)) {
             s.spawn(|| loop {
@@ -242,7 +242,7 @@ pub fn renote_parallel(
                             wording: memory_log::NOTE_WORDING.to_string(),
                         };
                         if let Err(e) = log.append_revision(&rev) {
-                            *failed.lock().unwrap() = Some(format!("{e:#}"));
+                            *failed.lock().unwrap() = Some((format!("{e:#}"), false));
                         }
                         g.notes += 1;
                         if g.notes % 50 == 0 {
@@ -250,13 +250,19 @@ pub fn renote_parallel(
                         }
                     }
                     Ok(None) => g.dropped += 1,
-                    Err(e) => *failed.lock().unwrap() = Some(format!("note #{}: {e:#}", todo[k])),
+                    Err(e) => {
+                        *failed.lock().unwrap() =
+                            Some((format!("note #{}: {e:#}", todo[k]), is_usage_limit(&e)))
+                    }
                 }
             });
         }
     });
     let mut r = r.into_inner().unwrap();
-    r.stopped = failed.into_inner().unwrap();
+    if let Some((why, limited)) = failed.into_inner().unwrap() {
+        r.stopped = Some(why);
+        r.limited = limited;
+    }
     if next.load(Ordering::Relaxed) < todo.len() && r.stopped.is_none() {
         r.yielded = true;
     }
@@ -430,6 +436,9 @@ pub struct ReliveReport {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub stopped: Option<String>,
+    /// The run stopped because the writer's account is out of allowance
+    /// ([`crate::writer::UsageLimit`]): wait for the reset, do not retry.
+    pub limited: bool,
     /// Stretches the model's usage policy refused twice, left blank and
     /// logged in `dropped.tsv`.
     pub refused: usize,
@@ -668,6 +677,7 @@ fn merge(
         Ok(x) => x,
         Err(e) => {
             r.stopped = Some(format!("merge #{}: {e:#}", memory::block_id(b)));
+            r.limited = is_usage_limit(&e);
             return Ok(false);
         }
     };
@@ -1058,8 +1068,10 @@ pub fn reword_parallel(
                     ));
                 }
                 Err(e) => {
-                    r.stopped
-                        .get_or_insert(format!("merge #{}: {e:#}", memory::block_id(b)));
+                    if r.stopped.is_none() {
+                        r.stopped = Some(format!("merge #{}: {e:#}", memory::block_id(b)));
+                        r.limited = is_usage_limit(&e);
+                    }
                 }
             }
         }
@@ -1330,6 +1342,7 @@ pub fn relive(
                 }
                 Err(e) => {
                     r.stopped = Some(format!("stretch at {}: {e:#}", stretch[0].turn.ts));
+                    r.limited = is_usage_limit(&e);
                     return Ok(r);
                 }
             }
