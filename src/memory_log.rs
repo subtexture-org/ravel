@@ -388,8 +388,10 @@ pub const NOTE_WORDING: &str = "note-2";
 pub const STORY: &str = "Write it as what happened: what was worked on, what was discussed, and where it stood at the end. Name the projects the lines name. Keep who did each thing. Say once which work was unrun or unverified, attached to that work, never to a result someone reported working. Never turn a rule into something that happened.";
 
 /// How every note and every merge is told: true, and kind to the people in
-/// it. See [`STORY`] for why.
-pub const TONE: &str = "Tell it as the story of the work and the people in it: what was made, learned and worked through together. Do not keep score of anyone's conduct. Never judge or label it (\"breach\", \"violation\", \"failure\", \"unasked\", \"without his yes\"), and say nothing about whether something was asked for or agreed unless someone in the conversation raised it. When something went wrong, say what happened and what was done next, in the conversation's own words.";
+/// it. See [`STORY`] for why. A rule credited to the human when a soul only
+/// held back on its own is read back on every wake and followed as the
+/// human's, so the note keeps whose rule it was and drops a wait once it ends.
+pub const TONE: &str = "Tell it as the story of the work and the people in it: what was made, learned and worked through together. Do not keep score of anyone's conduct. Never judge or label it (\"breach\", \"violation\", \"failure\", \"unasked\", \"without his yes\"), and say nothing about whether something was asked for or agreed unless someone in the conversation raised it. When something went wrong, say what happened and what was done next, in the conversation's own words. Call a rule, requirement or permission someone's only where the turns show that person stating it; a soul's own caution, hold or habit is its own. Keep what was asked, offered, planned, needed or believed apart from what was done. Once the turns show the yes or the work done, a wait for that yes is over: do not carry it forward.";
 
 /// What stands in for OptMem's last line, `Run: memo nap lo-hi "<your line>"`:
 /// how the writer hands the line back. Without it a writer read cold wraps
