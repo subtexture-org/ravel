@@ -29,8 +29,20 @@ USAGE:
       One soul in detail: its health check (exit 1 = needs attention), what
       its store holds, and where its memory stands.
 
-  ravel souls
+  ravel store list
       Every soul this machine's raveld serves, with its id and folder.
+      `ravel souls` says the same.
+
+  ravel store add <dir> [--restart]
+      Make <dir>'s .ravel/ and have raveld serve it. <dir> must be a soul
+      repo with a .lex/repo.yml (`git lex init`). Under Subtexture every
+      soul repo in stores.toml is served and ravel adds no line; ravel on
+      its own lists <dir> under souls in its config. Never asks anything.
+      --restart restarts raveld so it serves <dir> now.
+
+  ravel store remove <dir> [--restart]
+      Take <dir> out of ravel's own souls list. Its .ravel/ is left as it
+      is. Under Subtexture, take it out of stores.toml instead.
 
   ravel harnesses
       Every harness ravel knows of as a place conversations are kept:
@@ -167,6 +179,94 @@ fn harnesses() -> Result<()> {
     Ok(())
 }
 
+/// `ravel store add` and `remove`.
+fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
+    use ravel::daemon::config::{self, SoulList};
+    let given = config::expand_tilde(dir);
+    let dir = given
+        .canonicalize()
+        .with_context(|| format!("{}: no such folder", given.display()))?;
+    let list = config::soul_list();
+    if add {
+        if !dir.join(".lex/repo.yml").is_file() || !config::is_soul(&dir) {
+            anyhow::bail!(
+                "{} is not a soul repo: ravel keeps conversations for souls, named by the \
+                 squad and username in .lex/repo.yml. Make it one with `git lex init` there, \
+                 or `subtexture init {}`",
+                dir.display(),
+                dir.display()
+            );
+        }
+        let names = ravel::names::Names::for_soul(&dir)?;
+        if names.username().is_none() {
+            anyhow::bail!(
+                "{}/.lex/repo.yml names no squad and username; `git lex kit-update` there writes them",
+                dir.display()
+            );
+        }
+        let pocket = dir.join(".ravel/_ignore");
+        std::fs::create_dir_all(&pocket).with_context(|| format!("create {}", pocket.display()))?;
+        match &list {
+            SoulList::Registry(f) if config::registry_lists(f, &dir)? => {
+                println!(
+                    "{}: served from {}; ravel adds no line",
+                    dir.display(),
+                    f.display()
+                );
+            }
+            SoulList::Registry(f) => {
+                println!(
+                    "{}: .ravel/ is ready. raveld serves the soul repos in {}, and it is not \
+                     there yet: `subtexture init {}` adds it (ravel never writes that file)",
+                    dir.display(),
+                    f.display(),
+                    dir.display()
+                );
+            }
+            SoulList::Config(f) => {
+                if config::add_soul(f, &dir)? {
+                    println!("{}: added to souls in {}", dir.display(), f.display());
+                } else {
+                    println!("{}: already in souls in {}", dir.display(), f.display());
+                }
+            }
+        }
+    } else {
+        match &list {
+            SoulList::Registry(f) => anyhow::bail!(
+                "raveld serves every soul repo in {}; take {} out of that file to stop it",
+                f.display(),
+                dir.display()
+            ),
+            SoulList::Config(f) => {
+                if config::remove_soul(f, &dir)? {
+                    println!(
+                        "{}: removed from souls in {}; its .ravel/ is left as it is",
+                        dir.display(),
+                        f.display()
+                    );
+                } else {
+                    println!("{}: not in souls in {}", dir.display(), f.display());
+                }
+            }
+        }
+    }
+    if restart {
+        let code = std::process::Command::new(ravel::client::raveld_binary())
+            .arg("restart")
+            .status()
+            .context("restart raveld")?
+            .code()
+            .unwrap_or(1);
+        if code != 0 {
+            std::process::exit(code);
+        }
+    } else {
+        println!("raveld picks this up when it next starts; --restart does it now");
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     // `--json` is the one flag, and only `query` and `sparql` take it
@@ -188,6 +288,13 @@ fn main() -> Result<()> {
         }
         // Reads only the home folder, so it needs no raveld.
         ["harnesses"] => return harnesses(),
+        // Edits a list and a folder only, so it needs no raveld; --restart
+        // starts one with the change.
+        ["store", verb @ ("add" | "remove"), dir, rest @ ..]
+            if rest.is_empty() || rest == ["--restart"] =>
+        {
+            return store_edit(verb == &"add", dir, !rest.is_empty());
+        }
         // The daemon's lifecycle, handed to raveld as it stands: `stop` must
         // not start one first, so this comes before the client is made.
         ["daemon", verb @ ("run" | "start" | "stop" | "restart" | "status"), rest @ ..]
@@ -235,7 +342,7 @@ fn main() -> Result<()> {
         [] => status(&cfg, &client),
         ["status"] => soul_status(&client, &resolve(&client, None)?),
         ["status", s] => soul_status(&client, &resolve(&client, Some(s))?),
-        ["souls"] => souls(&client),
+        ["store", "list"] | ["souls"] => souls(&client),
         ["sync"] => sync(&client, &resolve(&client, None)?, None),
         ["sync", s] => sync(&client, &resolve(&client, Some(s))?, None),
         ["sync", s, dir] => sync(&client, &resolve(&client, Some(s))?, Some(dir)),

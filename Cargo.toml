@@ -40,6 +40,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync",
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking"] }
 serde_yaml = "0.9"
 toml = "0.8"
+toml_edit = "0.22"
 # Outside queries are prepared by the stack's shared crate (m4xx's) before
 # the store sees them: ontology rewriting now, short addresses at the cutover.
 calamus = { git = "https://github.com/subtexture-org/calamus", tag = "v0.2.0", features = ["turtle"] }

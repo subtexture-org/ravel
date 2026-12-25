@@ -93,8 +93,13 @@ ravel status ~/souls/ada
 ravel query
 ravel query '<soul/Query/turns-on-day>' day=2026-01-15
 
-# 5. List all registered souls and sync status
-ravel souls
+# 5. The souls raveld serves, and adding or removing one. A soul repo needs
+#    a .lex/repo.yml (`git lex init`). Under Subtexture every soul repo in
+#    stores.toml is served and `subtexture init <dir>` does the adding; ravel
+#    on its own lists souls in its config. Nothing here asks a question.
+ravel store list               # `ravel souls` says the same
+ravel store add <dir> --restart
+ravel store remove <dir> --restart   # leaves <dir>/.ravel/ as it is
 
 # 6. Trigger an immediate sync pass (raveld runs every 30 seconds anyway)
 ravel sync

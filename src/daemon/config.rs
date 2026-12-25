@@ -181,7 +181,7 @@ pub fn log_path() -> PathBuf {
 
 /// A registered repo that is a soul: it carries the soul kit or a `SOUL.md`.
 /// The registry lists every git-lex repo; ravel keeps conversations for souls.
-fn is_soul(repo: &Path) -> bool {
+pub fn is_soul(repo: &Path) -> bool {
     repo.join(".lex/kit/subtexture-org/git-lex-kit-soul")
         .is_dir()
         || repo.join(".lex/kit/repolex-ai/git-lex-kit-soul").is_dir()
@@ -694,5 +694,238 @@ mod tests {
         .unwrap();
         assert!(DaemonConfig::load_from(&p).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+/// Where `ravel store add` and `remove` keep a soul's line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SoulList {
+    /// Subtexture's registry: every soul repo in it is served, and ravel
+    /// never writes it.
+    Registry(PathBuf),
+    /// `souls` in ravel's own config file, TOML or the earlier YAML.
+    Config(PathBuf),
+}
+
+/// The list raveld reads its souls from on this machine.
+pub fn soul_list() -> SoulList {
+    soul_list_in(&paths())
+}
+
+fn soul_list_in(paths: &tessera::SubtexturePaths) -> SoulList {
+    let file = config_path_in(paths);
+    let registry = paths.stores_registry_file();
+    if file.extension().is_some_and(|e| e == "toml") && registry.exists() {
+        SoulList::Registry(registry)
+    } else {
+        SoulList::Config(file)
+    }
+}
+
+/// Whether `dir` is listed in the registry at `file`.
+pub fn registry_lists(file: &Path, dir: &Path) -> Result<bool> {
+    let text = std::fs::read_to_string(file).with_context(|| format!("read {}", file.display()))?;
+    let reg: Registry =
+        toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
+    Ok(reg
+        .stores
+        .iter()
+        .any(|s| same_dir(&expand_tilde(&s.path), dir)))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let c = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    c(a) == c(b)
+}
+
+/// Add `dir` to `souls` in ravel's own config file, made if missing. False
+/// when it was already there.
+pub fn add_soul(file: &Path, dir: &Path) -> Result<bool> {
+    edit_souls(file, dir, true)
+}
+
+/// Take `dir` out of `souls` in ravel's own config file. False when it was
+/// not there.
+pub fn remove_soul(file: &Path, dir: &Path) -> Result<bool> {
+    edit_souls(file, dir, false)
+}
+
+fn edit_souls(file: &Path, dir: &Path, add: bool) -> Result<bool> {
+    let text = match std::fs::read_to_string(file) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+    };
+    let listed = DaemonConfig::load_from(file)?
+        .souls
+        .iter()
+        .any(|p| same_dir(p, dir));
+    if listed == add {
+        return Ok(false);
+    }
+    let dir_text = dir.display().to_string();
+    let edited = if file.extension().is_some_and(|e| e == "toml") {
+        toml_souls(&text, &dir_text, add, file)?
+    } else {
+        yaml_souls(&text, &dir_text, add, file)?
+    };
+    if let Some(parent) = file.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    std::fs::write(file, edited).with_context(|| format!("write {}", file.display()))?;
+    // Read back, so a file the edit left wrong is said now, not at the next
+    // start of raveld.
+    let now = DaemonConfig::load_from(file)?
+        .souls
+        .iter()
+        .any(|p| same_dir(p, dir));
+    anyhow::ensure!(
+        now == add,
+        "{}: the edit did not take; the file is left as written, check it by hand",
+        file.display()
+    );
+    Ok(true)
+}
+
+fn toml_souls(text: &str, dir: &str, add: bool, file: &Path) -> Result<String> {
+    let mut doc: toml_edit::DocumentMut = text
+        .parse()
+        .with_context(|| format!("parse {}", file.display()))?;
+    if doc.get("souls").is_none() {
+        doc["souls"] = toml_edit::value(toml_edit::Array::new());
+    }
+    let arr = doc["souls"]
+        .as_array_mut()
+        .with_context(|| format!("{}: souls is not a list", file.display()))?;
+    if add {
+        arr.push(dir);
+    } else {
+        arr.retain(|v| {
+            v.as_str()
+                .is_none_or(|s| !same_dir(&expand_tilde(s), Path::new(dir)))
+        });
+    }
+    Ok(doc.to_string())
+}
+
+/// The earlier YAML, edited by line inside the `souls:` block only, so its
+/// comments stay where they are.
+fn yaml_item(l: &str) -> Option<&str> {
+    l.trim_start().strip_prefix("- ").map(str::trim)
+}
+
+fn yaml_souls(text: &str, dir: &str, add: bool, file: &Path) -> Result<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines.iter().position(|l| l.trim_end() == "souls:");
+    let Some(start) = start else {
+        if !add {
+            return Ok(text.to_string());
+        }
+        let mut out = text.to_string();
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("souls:\n  - {dir}\n"));
+        return Ok(out);
+    };
+    // The block runs while lines are indented, blank, or comments.
+    let mut end = start + 1;
+    while end < lines.len() {
+        let l = lines[end];
+        if l.trim().is_empty() || l.starts_with(' ') || l.starts_with('\t') || l.starts_with('#') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    let mut out: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+    if add {
+        let last = (start + 1..end)
+            .rev()
+            .find(|&i| yaml_item(lines[i]).is_some());
+        let at = last.map_or(start + 1, |i| i + 1);
+        out.insert(at, format!("  - {dir}"));
+    } else {
+        let hit = (start + 1..end).find(|&i| {
+            yaml_item(lines[i]).is_some_and(|p| same_dir(&expand_tilde(p), Path::new(dir)))
+        });
+        let Some(i) = hit else {
+            anyhow::bail!(
+                "{}: {dir} is a soul here but not as a plain line under souls:; take it out by hand",
+                file.display()
+            );
+        };
+        out.remove(i);
+    }
+    let mut joined = out.join("\n");
+    if text.ends_with('\n') {
+        joined.push('\n');
+    }
+    Ok(joined)
+}
+
+#[cfg(test)]
+mod soul_list_tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("ravel-soul-list-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn yaml_keeps_its_comments_and_takes_one_line_per_soul() {
+        let d = scratch("yaml");
+        let f = d.join("config.yml");
+        let a = d.join("a");
+        let b = d.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(
+            &f,
+            format!(
+                "# top\ninterval_secs: 5\nsouls:\n  # group\n  - {}\n\n# the writer\nmemory:\n  writer: claude-code\n",
+                a.display()
+            ),
+        )
+        .unwrap();
+        assert!(add_soul(&f, &b).unwrap());
+        assert!(!add_soul(&f, &b).unwrap(), "a second add changes nothing");
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(
+            t.contains(&format!("  - {}\n  - {}\n", a.display(), b.display())),
+            "{t}"
+        );
+        assert!(
+            t.contains("# group")
+                && t.contains("# the writer")
+                && t.contains("writer: claude-code")
+        );
+        assert!(remove_soul(&f, &a).unwrap());
+        assert!(!remove_soul(&f, &a).unwrap());
+        let cfg = DaemonConfig::load_from(&f).unwrap();
+        assert_eq!(cfg.souls.len(), 1);
+        assert!(same_dir(&cfg.souls[0], &b));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn toml_is_made_if_missing_and_keeps_its_comments() {
+        let d = scratch("toml");
+        let f = d.join("ravel").join("config.toml");
+        let a = d.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        assert!(add_soul(&f, &a).unwrap());
+        let mut t = std::fs::read_to_string(&f).unwrap();
+        t = format!("# mine\n{t}");
+        std::fs::write(&f, &t).unwrap();
+        assert!(!add_soul(&f, &a).unwrap());
+        assert!(remove_soul(&f, &a).unwrap());
+        let t = std::fs::read_to_string(&f).unwrap();
+        assert!(t.starts_with("# mine"), "{t}");
+        assert!(DaemonConfig::load_from(&f).unwrap().souls.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 }
