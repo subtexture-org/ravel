@@ -174,6 +174,13 @@ pub fn keep_stores_open() {
     HELD.get_or_init(Default::default);
 }
 
+/// Whether this process shares one handle per store between threads. Such a
+/// handle cannot be closed from one place, so a store must not be moved
+/// while it is set.
+pub fn keeps_stores_open() -> bool {
+    HELD.get().is_some()
+}
+
 fn held_stores() -> Option<&'static HeldStores> {
     HELD.get()
 }

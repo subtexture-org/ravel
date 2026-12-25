@@ -179,6 +179,14 @@ fn serve() -> Result<()> {
         cfg.souls.len(),
         cfg.interval_secs
     ));
+    // A store under other addresses moves now, one at a time, before any
+    // handle is shared or any request is served. A soul whose store cannot
+    // move says why on every pass until it can.
+    for repo in &cfg.souls {
+        if let Err(e) = ravel::readdress::move_if_old(repo) {
+            daemon::log(format!("{}: store not moved: {e:#}", repo.display()));
+        }
+    }
     ravel::graph::keep_stores_open();
     let d = Arc::new(Daemon::open(cfg)?);
     for p in &d.problems {

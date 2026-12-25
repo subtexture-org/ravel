@@ -102,6 +102,11 @@ pub fn is_old(store: &Store, names: &Names) -> Result<bool> {
 /// Open a soul's store read-write, moving it to the soul's addresses first
 /// if it is still under the old ones. Every writer opens through here.
 pub fn open_current(repo: &Path, names: &Names) -> Result<Store> {
+    open_current_in(repo, names, graph::keeps_stores_open())
+}
+
+/// [`open_current`], told whether store handles are shared in this process.
+fn open_current_in(repo: &Path, names: &Names, shared: bool) -> Result<Store> {
     let store_dir = repo.join(crate::sync::STORE_SUBDIR);
     let store = graph::open(&store_dir)?;
     // A store found current stays current: nothing writes old addresses.
@@ -117,6 +122,18 @@ pub fn open_current(repo: &Path, names: &Names) -> Result<Store> {
             s.insert(store_dir.clone());
         }
         return Ok(store);
+    }
+    // A shared handle may be open in another thread, and RocksDB writes and
+    // removes files by folder name: moving the folder under it would leave
+    // the moved store missing files. raveld moves stores at start instead,
+    // before it shares any handle ([`move_if_old`]).
+    if shared {
+        bail!(
+            "{}: the store is under other addresses and must move to {}; raveld moves a store \
+             only as it starts, so restart raveld",
+            repo.display(),
+            names.base()
+        );
     }
     drop(store);
     graph::release(&store_dir);
@@ -138,6 +155,23 @@ pub fn open_current(repo: &Path, names: &Names) -> Result<Store> {
     let store = graph::open(&store_dir)?;
     crate::memory_log::project_into(&store, repo, names)?;
     Ok(store)
+}
+
+/// Move the store of the soul at `repo` if it is under other addresses, in
+/// a process that has not yet started sharing store handles. A soul with no
+/// store yet has nothing to move.
+pub fn move_if_old(repo: &Path) -> Result<()> {
+    if !repo
+        .join(crate::sync::STORE_SUBDIR)
+        .join("CURRENT")
+        .exists()
+    {
+        return Ok(());
+    }
+    let names = Names::for_soul(repo)?;
+    drop(open_current(repo, &names)?);
+    graph::release(&repo.join(crate::sync::STORE_SUBDIR));
+    Ok(())
 }
 
 fn turns(store: &Store) -> Result<usize> {
@@ -588,6 +622,36 @@ mod tests {
         assert!(!dump.iter().any(|l| l.contains("NamedGraph/optmem")));
         assert!(!dump.iter().any(|l| l.contains("NamedGraph/recent")));
         drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_is_never_moved_under_a_shared_handle() {
+        let dir = scratch("live");
+        let repo = dir.join("soul");
+        let store_dir = repo.join(crate::sync::STORE_SUBDIR);
+        std::fs::create_dir_all(repo.join(".lex")).unwrap();
+        std::fs::create_dir_all(store_dir.parent().unwrap()).unwrap();
+        std::fs::write(
+            repo.join(".lex/repo.yml"),
+            "squad: newsquad\nusername: newname\n",
+        )
+        .unwrap();
+        {
+            let s = graph::open(&store_dir).unwrap();
+            s.load_from_reader(RdfFormat::NQuads, RENAMED.as_bytes())
+                .unwrap();
+            s.flush().unwrap();
+        }
+        let names = Names::for_soul(&repo).unwrap();
+        let e = open_current_in(&repo, &names, true)
+            .err()
+            .expect("a live move must be refused");
+        assert!(format!("{e}").contains("restart raveld"), "{e}");
+        assert!(!sibling(&store_dir, "oxigraph.before-oldsquad-oldname").exists());
+        // Unshared, the same store moves.
+        drop(open_current_in(&repo, &names, false).unwrap());
+        assert!(sibling(&store_dir, "oxigraph.before-oldsquad-oldname").exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
