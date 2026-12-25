@@ -51,6 +51,20 @@ pub struct SyncSummary {
     pub agy_unattributed: Vec<String>,
     pub agy_lossy: Vec<String>,
     pub agy_failed: Vec<String>,
+    #[serde(default)]
+    pub qwen_mirrored: usize,
+    #[serde(default)]
+    pub qwen_unchanged: usize,
+    #[serde(default)]
+    pub qwen_sessions: usize,
+    #[serde(default)]
+    pub qwen_skipped: usize,
+    #[serde(default)]
+    pub qwen_turns: usize,
+    #[serde(default)]
+    pub qwen_unattributed: Vec<String>,
+    #[serde(default)]
+    pub qwen_failed: Vec<String>,
     pub claude_ai_exports: usize,
     pub claude_ai_conversations: usize,
     pub claude_ai_turns: usize,
@@ -77,6 +91,13 @@ impl From<&SyncStats> for SyncSummary {
             agy_unattributed: s.agy.unattributed.clone(),
             agy_lossy: s.agy.lossy.clone(),
             agy_failed: s.agy.failed.clone(),
+            qwen_mirrored: s.qwen.mirrored,
+            qwen_unchanged: s.qwen.unchanged,
+            qwen_sessions: s.qwen.sessions,
+            qwen_skipped: s.qwen.skipped,
+            qwen_turns: s.qwen.turns,
+            qwen_unattributed: s.qwen.unattributed.clone(),
+            qwen_failed: s.qwen.failed.clone(),
             claude_ai_exports: s.claude_ai.exports,
             claude_ai_conversations: s.claude_ai.conversations,
             claude_ai_turns: s.claude_ai.turns,
@@ -173,6 +194,7 @@ fn unread_files(stats: &crate::sync::SyncStats) -> Option<String> {
         .failed
         .iter()
         .chain(&stats.agy.failed)
+        .chain(&stats.qwen.failed)
         .chain(&stats.claude_ai.failed)
         .collect();
     let first = all.first()?;
@@ -405,7 +427,7 @@ impl Daemon {
             Ok(stats) => {
                 st.last_error = unread_files(stats);
                 let sum = SyncSummary::from(stats);
-                if sum.sessions + sum.agy_sessions + sum.claude_ai_conversations > 0 {
+                if sum.sessions + sum.agy_sessions + sum.qwen_sessions + sum.claude_ai_conversations > 0 {
                     self.mark(&soul.id);
                 }
                 st.last = Some(sum);
@@ -511,12 +533,15 @@ pub async fn run_sync_loop(d: Arc<Daemon>) {
                     + s.sessions
                     + s.agy_mirrored
                     + s.agy_sessions
+                    + s.qwen_mirrored
+                    + s.qwen_sessions
                     + s.claude_ai_conversations
                     > 0
                 {
                     log(format!(
-                        "{id}: mirrored {} → ingested {} session(s), {} turns; agy mirrored {} → {} conversation(s); claude.ai {} conversation(s), {} turns",
+                        "{id}: mirrored {} → ingested {} session(s), {} turns; agy mirrored {} → {} conversation(s); qwen-code mirrored {} → {} session(s); claude.ai {} conversation(s), {} turns",
                         s.mirrored, s.sessions, s.turns, s.agy_mirrored, s.agy_sessions,
+                        s.qwen_mirrored, s.qwen_sessions,
                         s.claude_ai_conversations, s.claude_ai_turns
                     ));
                 }

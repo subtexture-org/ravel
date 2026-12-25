@@ -195,6 +195,9 @@ fn to_turns(events: &[crate::Event], source: &str) -> Vec<ProseTurn> {
                 ("agy", "USER_EXPLICIT") => "user",
                 ("agy", "MODEL") => "assistant",
                 ("agy", _) => return None,
+                ("qwen-code", "user") => "user",
+                ("qwen-code", "assistant") => "assistant",
+                ("qwen-code", _) => return None,
                 (_, r) => r,
             };
             let mut t = authored(e);
@@ -390,6 +393,34 @@ pub fn conversations(repo: &Path) -> Result<Vec<Conversation>> {
                 id,
                 place: String::new(),
                 turns: to_turns(&parsed.events, "agy"),
+            });
+        }
+    }
+    let qwen = repo.join(crate::sync::QWEN_TRANSCRIPTS_SUBDIR);
+    if qwen.is_dir() {
+        for e in std::fs::read_dir(&qwen)?.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let id = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let Ok(s) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(ev) = crate::qwen::parse_transcript(&s) else {
+                continue;
+            };
+            let place = crate::qwen::read_cwd_sidecar(&qwen.join(format!("{id}.cwd.json")))
+                .unwrap_or_default();
+            out.push(Conversation {
+                source: "qwen-code",
+                id,
+                place,
+                turns: to_turns(&ev, "qwen-code"),
             });
         }
     }
@@ -790,6 +821,68 @@ pub fn conversations_unread(
                     source: "agy",
                     id,
                     place: String::new(),
+                    turns,
+                },
+                from_start: true,
+                key,
+                upto: len,
+                upto_mark: mark,
+            });
+        }
+    }
+    let qwen = repo.join(crate::sync::QWEN_TRANSCRIPTS_SUBDIR);
+    if qwen.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&qwen)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl"))
+            .collect();
+        files.sort();
+        for p in files {
+            let id = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let key = ("qwen-code".to_string(), id.clone());
+            let len = len_of(&p);
+            let Some(mark) = crate::sync::mark_before(&p, len) else {
+                continue;
+            };
+            if at
+                .places
+                .get(&key)
+                .is_some_and(|k| k.quiet_at == len && k.mark == mark)
+            {
+                continue;
+            }
+            let Ok(s) = std::fs::read_to_string(&p) else {
+                continue;
+            };
+            let Ok(ev) = crate::qwen::parse_transcript(&s) else {
+                continue;
+            };
+            let turns = to_turns(&ev, "qwen-code");
+            let unread = turns.iter().any(|t| is_unread(t, done));
+            at.places.insert(
+                key.clone(),
+                Place {
+                    from: len,
+                    mark,
+                    quiet_at: if unread { 0 } else { len },
+                    subagent: false,
+                },
+            );
+            if !unread {
+                continue;
+            }
+            let place = crate::qwen::read_cwd_sidecar(&qwen.join(format!("{id}.cwd.json")))
+                .unwrap_or_default();
+            out.push(Unread {
+                conv: Conversation {
+                    source: "qwen-code",
+                    id,
+                    place,
                     turns,
                 },
                 from_start: true,

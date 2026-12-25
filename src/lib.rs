@@ -28,6 +28,7 @@ pub mod names;
 pub mod outside;
 pub mod peers;
 pub mod project;
+pub mod qwen;
 pub mod readdress;
 pub mod reader;
 pub mod soul;

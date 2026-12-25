@@ -410,6 +410,14 @@ fn where_label(c: &Conversation) -> String {
             }
         ),
         "agy" => "Antigravity (Gemini)".to_string(),
+        "qwen-code" => format!(
+            "Qwen Code, {}",
+            if c.place.is_empty() {
+                "unknown directory"
+            } else {
+                &c.place
+            }
+        ),
         "claude.ai" => format!("Claude desktop app, {}", c.place.trim_start_matches("a ")),
         other => other.to_string(),
     };

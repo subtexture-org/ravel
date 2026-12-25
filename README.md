@@ -388,9 +388,11 @@ failure:
 <soul repo>/.ravel/_ignore/               machine-local, gitignored — never git history
 ├── transcripts/claude-code/*.jsonl       byte-for-byte copies of Claude Code sessions
 ├── transcripts/agy/<conversation>.jsonl  copies of Gemini/Antigravity conversations
+├── transcripts/qwen-code/<session>.jsonl copies of Qwen Code sessions + .cwd.json sidecars
 ├── transcripts/claude-ai/<export>/       claude.ai exports, as downloaded
 ├── ingest-manifest.tsv                   what has been ingested, by size (claude-code)
 ├── ingest-manifest-agy.tsv               what has been ingested, by content hash (agy)
+├── ingest-manifest-qwen-code.tsv         what has been ingested, by byte length + mark (qwen-code)
 ├── ingest-manifest-claude-ai.tsv         each conversation's ingested version (claude.ai)
 ├── optmem/                               the memory: append-only, canonical
 │   ├── memories.jsonl                    OptMem's log: one note per line, in order noted
@@ -444,11 +446,11 @@ table. Every ten minutes raveld hands each soul's unread turns to the writer
 One conversation that cannot be parsed is reported and skipped; the rest of
 the soul is still synced.
 
-Three dialects: Claude Code (`~/.claude/projects/<slug>/*.jsonl`, one file per
+Four dialects: Claude Code (`~/.claude/projects/<slug>/*.jsonl`, one file per
 session; `<slug>` is the soul repository's absolute path with every `/`
 written as `-`, which is how Claude Code names the folder), Gemini/Antigravity (`~/.gemini/antigravity-cli/`, one directory per
-conversation, attributed to a soul through `history.jsonl`), and claude.ai
-exports (imported, never watched). The turn spine is the same for all three;
+conversation, attributed to a soul through `history.jsonl`), Qwen Code (`~/.qwen/projects/<slug>/chats/<uuid>.jsonl`, attributed strictly by its `<uuid>.cwd.json` sidecar; chats without a sidecar are reported in `ravel status` and never guessed), and claude.ai
+exports (imported, never watched). The turn spine is the same across all four;
 a claude.ai `human` turn is projected as `user`, the value Claude Code uses.
 
 ## The belief layer

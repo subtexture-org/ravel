@@ -445,8 +445,8 @@ fn souls(client: &Client) -> Result<()> {
                 Some(e) => format!("ERROR: {e}"),
                 None if last.is_null() => String::new(),
                 None => format!(
-                    "mirrored {} (unchanged {}), ingested {} session(s) ({} skipped), {} turns; agy {} conversation(s)",
-                    last["mirrored"], last["unchanged"], last["sessions"], last["skipped"], last["turns"], last["agy_sessions"]
+                    "mirrored {} (unchanged {}), ingested {} session(s) ({} skipped), {} turns; agy {} conversation(s); qwen-code {} session(s)",
+                    last["mirrored"], last["unchanged"], last["sessions"], last["skipped"], last["turns"], last["agy_sessions"], last["qwen_sessions"].as_u64().unwrap_or(0)
                 ),
             }
         );
@@ -790,7 +790,29 @@ fn sync(client: &Client, id: &str, sessions_dir: Option<&str>) -> Result<()> {
             s["agy_mirrored"], s["agy_unchanged"], s["agy_sessions"], s["agy_skipped"], s["agy_turns"], s["agy_gaps"]
         );
     }
-    for k in ["failed", "agy_lossy", "agy_unattributed", "agy_failed"] {
+    let qwen_any = [
+        "qwen_mirrored",
+        "qwen_unchanged",
+        "qwen_sessions",
+        "qwen_skipped",
+    ]
+    .iter()
+    .map(|k| s[k].as_u64().unwrap_or(0))
+    .sum::<u64>();
+    if qwen_any > 0 {
+        println!(
+            "[ravel sync] {id} qwen-code:   mirrored {} (unchanged {}) → ingested {} session(s) ({} skipped unchanged), {} turns",
+            s["qwen_mirrored"], s["qwen_unchanged"], s["qwen_sessions"], s["qwen_skipped"], s["qwen_turns"]
+        );
+    }
+    for k in [
+        "failed",
+        "agy_lossy",
+        "agy_unattributed",
+        "agy_failed",
+        "qwen_unattributed",
+        "qwen_failed",
+    ] {
         if let Some(list) = s[k].as_array() {
             if !list.is_empty() {
                 println!(

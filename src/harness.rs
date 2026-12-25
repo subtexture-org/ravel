@@ -72,6 +72,14 @@ pub const KNOWN: &[Source] = &[
         checked: true,
     },
     Source {
+        name: "qwen-code",
+        reads: Reads::EveryPass,
+        places: &[".qwen/projects"],
+        form: "JSONL, <encoded folder>/chats/<session uuid>.jsonl, a line per record; parentUuid links the turns; message.parts holds text, thought, functionCall and functionResponse",
+        folder: "<session uuid>.cwd.json beside the chat holds the exact working directory; a chat with no sidecar is reported, never guessed",
+        checked: true,
+    },
+    Source {
         name: "claude-ai",
         reads: Reads::OnImport,
         places: &[],
