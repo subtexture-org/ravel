@@ -1,23 +1,49 @@
 //! Qwen Code dialect adapter: session JSONL → generic `Event`s.
 //!
 //! Qwen Code writes one JSONL file per session under
-//! `~/.qwen/projects/<encoded-cwd>/chats/<session-uuid>.jsonl` alongside a
-//! `<session-uuid>.cwd.json` sidecar holding the exact working directory.
-//! Each line carries a Claude-style spine (`uuid`, `parentUuid`, `timestamp`,
-//! `type`, top-level `model`) and a Gemini-style `message.parts` array
-//! (`text`, `thought: true`, `functionCall`, `functionResponse`).
+//! `~/.qwen/projects/<encoded-cwd>/chats/<session-uuid>.jsonl` alongside small
+//! JSON sidecars (`<session-uuid>.cwd.json`, `attribution.json`,
+//! `prompt-time.json`, `title.json`, `recency.json`, `runtime.json`,
+//! `artifacts.json`, and `telemetry.json`). Sync mirrors every small
+//! `<session-uuid>.*.json` sibling and skips `<session-uuid>.telemetry.json`
+//! (large telemetry log, not canonical conversation or attribution data).
+//!
+//! Each JSONL line carries a Claude-style spine (`uuid`, `parentUuid`,
+//! `timestamp`, `type`, top-level `model`) and a Gemini-style `message.parts`
+//! array (`text`, `thought: true`, `functionCall`, `functionResponse`).
 
 use crate::{Event, SourceKind, TextSpan};
 use anyhow::{bail, Result};
 use serde_json::Value;
 
+/// Result of parsing one Qwen Code `.jsonl` transcript.
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub events: Vec<Event>,
+    /// Conversational/tool records skipped because `uuid` was missing or empty.
+    pub missing_uuid: usize,
+}
+
+/// Outcome of reading a `<session>.cwd.json` sidecar.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CwdSidecar {
+    /// Sidecar parsed cleanly and carried a non-empty `cwd`.
+    Ok(String),
+    /// Sidecar file does not exist beside the transcript.
+    Missing,
+    /// Sidecar file exists (or failed I/O other than NotFound), could not be
+    /// parsed as JSON, or lacked a non-empty `cwd` string.
+    Unreadable(String),
+}
+
 /// Parse one Qwen Code `.jsonl` transcript into generic Events.
 ///
 /// Recognizes `user`, `assistant`, `tool_result`, and `system` records.
 /// Fails loud on any unknown record `type` rather than silently skipping it,
-/// so dialect changes surface immediately.
-pub fn parse_transcript(jsonl: &str) -> Result<Vec<Event>> {
-    let mut events = Vec::new();
+/// so dialect changes surface immediately. Records missing a `uuid` are
+/// counted in [`Parsed::missing_uuid`] rather than dropped silently.
+pub fn parse_transcript(jsonl: &str) -> Result<Parsed> {
+    let mut parsed = Parsed::default();
     for (line_no, raw) in jsonl.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
@@ -38,7 +64,10 @@ pub fn parse_transcript(jsonl: &str) -> Result<Vec<Event>> {
         }
         let event_id = match o.get("uuid").and_then(Value::as_str) {
             Some(s) if !s.is_empty() => s.to_string(),
-            _ => continue,
+            _ => {
+                parsed.missing_uuid += 1;
+                continue;
+            }
         };
         let parent_id = o
             .get("parentUuid")
@@ -80,21 +109,40 @@ pub fn parse_transcript(jsonl: &str) -> Result<Vec<Event>> {
             }
             _ => crate::Wrote::Nobody,
         };
-        events.push(e);
+        parsed.events.push(e);
     }
-    Ok(events)
+    Ok(parsed)
 }
 
-/// Read the exact working directory from a `<session>.cwd.json` sidecar.
-/// Returns `None` when the file is missing, invalid JSON, or has no non-empty `cwd`.
-pub fn read_cwd_sidecar(path: &std::path::Path) -> Option<String> {
-    let raw = std::fs::read_to_string(path).ok()?;
-    let v: Value = serde_json::from_str(&raw).ok()?;
-    v.get("cwd")
+/// Read the exact working directory from a `<session>.cwd.json` sidecar,
+/// distinguishing a missing file from an unreadable or malformed one.
+pub fn read_cwd_sidecar_checked(path: &std::path::Path) -> CwdSidecar {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CwdSidecar::Missing,
+        Err(e) => return CwdSidecar::Unreadable(e.to_string()),
+    };
+    let v: Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(e) => return CwdSidecar::Unreadable(format!("invalid JSON: {e}")),
+    };
+    match v
+        .get("cwd")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    {
+        Some(cwd) => CwdSidecar::Ok(cwd.to_string()),
+        None => CwdSidecar::Unreadable("missing or empty cwd field".to_string()),
+    }
+}
+
+/// Convenience helper returning `Some(cwd)` when the sidecar is readable.
+pub fn read_cwd_sidecar(path: &std::path::Path) -> Option<String> {
+    match read_cwd_sidecar_checked(path) {
+        CwdSidecar::Ok(cwd) => Some(cwd),
+        CwdSidecar::Missing | CwdSidecar::Unreadable(_) => None,
+    }
 }
 
 fn reported_model(record: &Value) -> Option<String> {
@@ -259,7 +307,9 @@ mod tests {
     #[test]
     fn parses_synthetic_fixture_and_separates_thought_and_tools() {
         let raw = include_str!("../tests/fixtures/qwen/sample.jsonl");
-        let events = parse_transcript(raw).expect("sample fixture should parse");
+        let parsed = parse_transcript(raw).expect("sample fixture should parse");
+        assert_eq!(parsed.missing_uuid, 0);
+        let events = parsed.events;
         assert_eq!(events.len(), 3, "system line skipped; user, assistant, tool_result kept");
 
         assert_eq!(events[0].role, "user");
@@ -284,6 +334,14 @@ mod tests {
     }
 
     #[test]
+    fn counts_records_missing_uuid() {
+        let line = r#"{"parentUuid":null,"timestamp":"2026-01-01T00:00:00Z","type":"user","message":{"role":"user","parts":[{"text":"hi"}]}}"#;
+        let parsed = parse_transcript(line).expect("missing uuid should be counted, not fatal");
+        assert!(parsed.events.is_empty());
+        assert_eq!(parsed.missing_uuid, 1);
+    }
+
+    #[test]
     fn fails_loud_on_unknown_record_type() {
         let bad = r#"{"uuid":"u1","parentUuid":null,"timestamp":"2026-01-01T00:00:00Z","type":"mystery_event","message":{"role":"user","parts":[{"text":"hi"}]}}"#;
         let err = parse_transcript(bad).expect_err("unknown type must return Err");
@@ -291,9 +349,20 @@ mod tests {
     }
 
     #[test]
-    fn reads_cwd_sidecar() {
+    fn distinguishes_missing_and_unreadable_cwd_sidecar() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("tests/fixtures/qwen/sample.cwd.json");
-        assert_eq!(read_cwd_sidecar(&p).as_deref(), Some("/tmp/example-soul"));
+        assert_eq!(
+            read_cwd_sidecar_checked(&p),
+            CwdSidecar::Ok("/tmp/example-soul".to_string())
+        );
+        let missing = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/qwen/does-not-exist.cwd.json");
+        assert_eq!(read_cwd_sidecar_checked(&missing), CwdSidecar::Missing);
+
+        let tmp = std::env::temp_dir().join(format!("ravel-qwen-bad-cwd-{}.json", std::process::id()));
+        std::fs::write(&tmp, "{not json").unwrap();
+        assert!(matches!(read_cwd_sidecar_checked(&tmp), CwdSidecar::Unreadable(_)));
+        std::fs::remove_file(&tmp).ok();
     }
 }

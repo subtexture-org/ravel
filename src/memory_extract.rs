@@ -408,19 +408,17 @@ pub fn conversations(repo: &Path) -> Result<Vec<Conversation>> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let Ok(s) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let Ok(ev) = crate::qwen::parse_transcript(&s) else {
-                continue;
-            };
+            let s = std::fs::read_to_string(&p)
+                .with_context(|| format!("read qwen-code mirror {}", p.display()))?;
+            let parsed = crate::qwen::parse_transcript(&s)
+                .with_context(|| format!("parse qwen-code mirror {}", p.display()))?;
             let place = crate::qwen::read_cwd_sidecar(&qwen.join(format!("{id}.cwd.json")))
                 .unwrap_or_default();
             out.push(Conversation {
                 source: "qwen-code",
                 id,
                 place,
-                turns: to_turns(&ev, "qwen-code"),
+                turns: to_turns(&parsed.events, "qwen-code"),
             });
         }
     }
@@ -856,13 +854,11 @@ pub fn conversations_unread(
             {
                 continue;
             }
-            let Ok(s) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            let Ok(ev) = crate::qwen::parse_transcript(&s) else {
-                continue;
-            };
-            let turns = to_turns(&ev, "qwen-code");
+            let s = std::fs::read_to_string(&p)
+                .with_context(|| format!("read qwen-code mirror {}", p.display()))?;
+            let parsed = crate::qwen::parse_transcript(&s)
+                .with_context(|| format!("parse qwen-code mirror {}", p.display()))?;
+            let turns = to_turns(&parsed.events, "qwen-code");
             let unread = turns.iter().any(|t| is_unread(t, done));
             at.places.insert(
                 key.clone(),

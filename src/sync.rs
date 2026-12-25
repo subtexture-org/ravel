@@ -1597,7 +1597,9 @@ pub fn sync_soul_among(
     // Antigravity conversations pays nothing, and a failure on one side must
     // not be able to silently swallow the other's numbers.
     stats.agy = sync_agy(repo)?;
-    stats.qwen = sync_qwen(repo)?;
+    let mut known_souls = vec![repo.to_path_buf()];
+    known_souls.extend(nb.others.iter().cloned());
+    stats.qwen = sync_qwen_among(repo, &known_souls)?;
     stats.claude_ai = sync_claude_ai(repo)?;
     Ok(stats)
 }
@@ -1615,25 +1617,32 @@ pub fn qwen_projects_root() -> Result<PathBuf> {
 pub struct QwenConversation {
     pub id: String,
     pub source: PathBuf,
-    pub cwd_sidecar: PathBuf,
+    pub chats_dir: PathBuf,
     pub cwd: String,
 }
 
 /// Find Qwen Code sessions belonging to `repo`, plus any chats on disk that
-/// lack a valid `.cwd.json` sidecar (reported, never guessed from the slug).
+/// lack a readable `.cwd.json` sidecar or whose `cwd` belongs to no known soul
+/// (reported, never guessed from the slug).
 pub fn qwen_conversations_for(repo: &Path) -> Result<(Vec<QwenConversation>, Vec<String>)> {
-    qwen_conversations_in(&qwen_projects_root()?, repo)
+    qwen_conversations_in(&qwen_projects_root()?, repo, &[])
 }
 
-/// [`qwen_conversations_for`] against a named projects root.
+/// [`qwen_conversations_for`] against a named projects root and optional list
+/// of all registered soul folders on this machine.
 pub fn qwen_conversations_in(
     root: &Path,
     repo: &Path,
+    known_souls: &[PathBuf],
 ) -> Result<(Vec<QwenConversation>, Vec<String>)> {
     if !root.is_dir() {
         return Ok((Vec::new(), Vec::new()));
     }
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let known_canon: std::collections::HashSet<PathBuf> = known_souls
+        .iter()
+        .map(|p| p.canonicalize().unwrap_or_else(|_| p.clone()))
+        .collect();
     let mut mine = Vec::new();
     let mut unattributed = Vec::new();
 
@@ -1668,19 +1677,33 @@ pub fn qwen_conversations_in(
                 continue;
             }
             let cwd_sidecar = chats.join(format!("{id}.cwd.json"));
-            let Some(cwd) = qwen::read_cwd_sidecar(&cwd_sidecar) else {
-                unattributed.push(id);
-                continue;
+            let cwd = match qwen::read_cwd_sidecar_checked(&cwd_sidecar) {
+                qwen::CwdSidecar::Ok(c) => c,
+                qwen::CwdSidecar::Missing => {
+                    unattributed.push(format!("{id} (no .cwd.json sidecar)"));
+                    continue;
+                }
+                qwen::CwdSidecar::Unreadable(reason) => {
+                    unattributed.push(format!("{id} (unreadable .cwd.json: {reason})"));
+                    continue;
+                }
             };
             let cwd_path = PathBuf::from(&cwd);
+            let cwd_exists = cwd_path.exists();
             let cwd_canon = cwd_path.canonicalize().unwrap_or(cwd_path);
             if cwd_canon == repo_canon {
                 mine.push(QwenConversation {
                     id,
                     source,
-                    cwd_sidecar,
+                    chats_dir: chats.clone(),
                     cwd,
                 });
+            } else if !known_canon.is_empty() {
+                if !known_canon.contains(&cwd_canon) {
+                    unattributed.push(format!("{id} (cwd {cwd} belongs to no registered soul)"));
+                }
+            } else if !cwd_exists {
+                unattributed.push(format!("{id} (cwd {cwd} does not exist)"));
             }
         }
     }
@@ -1708,13 +1731,19 @@ struct QwenLoaded {
 
 /// Mirror and ingest this soul's Qwen Code sessions.
 pub fn sync_qwen(repo: &Path) -> Result<QwenStats> {
-    sync_qwen_in(&qwen_projects_root()?, repo)
+    sync_qwen_in(&qwen_projects_root()?, repo, &[])
 }
 
-/// [`sync_qwen`] against a named projects root.
-pub fn sync_qwen_in(root: &Path, repo: &Path) -> Result<QwenStats> {
+/// Mirror and ingest this soul's Qwen Code sessions, reporting chats whose
+/// sidecar `cwd` matches none of `known_souls`.
+pub fn sync_qwen_among(repo: &Path, known_souls: &[PathBuf]) -> Result<QwenStats> {
+    sync_qwen_in(&qwen_projects_root()?, repo, known_souls)
+}
+
+/// [`sync_qwen`] against a named projects root and optional known-soul list.
+pub fn sync_qwen_in(root: &Path, repo: &Path, known_souls: &[PathBuf]) -> Result<QwenStats> {
     let mut st = QwenStats::default();
-    let (convs, unattributed) = qwen_conversations_in(root, repo)?;
+    let (convs, unattributed) = qwen_conversations_in(root, repo, known_souls)?;
     st.unattributed = unattributed;
     if convs.is_empty() {
         return Ok(st);
@@ -1737,6 +1766,35 @@ pub fn sync_qwen_in(root: &Path, repo: &Path) -> Result<QwenStats> {
     Ok(st)
 }
 
+/// Mirror every small `<id>.*.json` sibling beside `<id>.jsonl`, skipping
+/// `<id>.telemetry.json` (large telemetry log, not canonical conversation data).
+fn mirror_qwen_sidecars(c: &QwenConversation, mirror: &Path) -> Result<()> {
+    let prefix = format!("{}.", c.id);
+    let skip = format!("{}.telemetry.json", c.id);
+    let Ok(entries) = std::fs::read_dir(&c.chats_dir) else {
+        return Ok(());
+    };
+    for e in entries.flatten() {
+        let src = e.path();
+        if !src.is_file() {
+            continue;
+        }
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with(&prefix) || !name.ends_with(".json") || name == skip {
+            continue;
+        }
+        let dst = mirror.join(name);
+        let same = dst.is_file() && std::fs::read(&src).ok() == std::fs::read(&dst).ok();
+        if !same {
+            std::fs::copy(&src, &dst)
+                .with_context(|| format!("copy {} → {}", src.display(), dst.display()))?;
+        }
+    }
+    Ok(())
+}
+
 fn sync_qwen_one(
     c: &QwenConversation,
     mirror: &Path,
@@ -1746,21 +1804,7 @@ fn sync_qwen_one(
     st: &mut QwenStats,
 ) -> Result<()> {
     let to = mirror.join(format!("{}.jsonl", c.id));
-    let sidecar_dst = mirror.join(format!("{}.cwd.json", c.id));
-    // Mirror the canonical `.cwd.json` sidecar beside the transcript.
-    if c.cwd_sidecar.is_file() {
-        let same_sidecar = sidecar_dst.is_file()
-            && std::fs::read(&c.cwd_sidecar).ok() == std::fs::read(&sidecar_dst).ok();
-        if !same_sidecar {
-            std::fs::copy(&c.cwd_sidecar, &sidecar_dst).with_context(|| {
-                format!(
-                    "copy {} → {}",
-                    c.cwd_sidecar.display(),
-                    sidecar_dst.display()
-                )
-            })?;
-        }
-    }
+    mirror_qwen_sidecars(c, mirror)?;
 
     let src_len = std::fs::metadata(&c.source)?.len();
     let src_mtime = mtime_nanos(&c.source);
@@ -1785,7 +1829,12 @@ fn sync_qwen_one(
     }
 
     let dst_len = std::fs::metadata(&to).map(|m| m.len()).unwrap_or(0);
-    if dst_len > 0 && dst_len <= src_len && same_bytes_before(&c.source, &to, dst_len) {
+    let mut mirror_unchanged_shrunk = false;
+    if dst_len == 0 {
+        std::fs::copy(&c.source, &to)
+            .with_context(|| format!("copy {} → {}", c.source.display(), to.display()))?;
+        st.mirrored += 1;
+    } else if dst_len <= src_len && same_bytes_before(&c.source, &to, dst_len) {
         if dst_len < src_len {
             append_after(&c.source, &to, dst_len)
                 .with_context(|| format!("extend {} from {}", to.display(), c.source.display()))?;
@@ -1793,16 +1842,37 @@ fn sync_qwen_one(
         } else {
             st.unchanged += 1;
         }
+    } else if src_len < dst_len && same_bytes_before(&to, &c.source, src_len) {
+        // Source shrank while remaining a prefix of our mirror: never drop
+        // bytes the mirror alone holds.
+        st.unchanged += 1;
+        mirror_unchanged_shrunk = true;
     } else {
+        // Source truly diverged from our mirror: preserve the prior copy aside
+        // before copying the new source, and record a loud failure entry.
+        let old_mark = mark_before(&to, dst_len).unwrap_or(0);
+        let aside_name = format!("{}.jsonl.before-{old_mark:016x}", c.id);
+        let aside = mirror.join(&aside_name);
+        std::fs::rename(&to, &aside)
+            .with_context(|| format!("preserve diverged mirror {} → {}", to.display(), aside.display()))?;
         std::fs::copy(&c.source, &to)
             .with_context(|| format!("copy {} → {}", c.source.display(), to.display()))?;
         st.mirrored += 1;
+        st.failed.push(format!(
+            "{}: source diverged from mirror; prior copy preserved as {aside_name}",
+            c.id
+        ));
+    }
+
+    if mirror_unchanged_shrunk && was.is_some() {
+        st.skipped += 1;
+        return Ok(());
     }
 
     let grown = was
         .as_ref()
         .filter(|w| w.len < src_len && mark_before(&to, w.len) == Some(w.mark));
-    let (events, upto, appended) = match grown {
+    let (parsed, upto, appended) = match grown {
         Some(w) => {
             let unread = read_unread(&to, w.len)?;
             (qwen::parse_transcript(&unread.text)?, unread.upto, true)
@@ -1812,6 +1882,13 @@ fn sync_qwen_one(
             (qwen::parse_transcript(&unread.text)?, unread.upto, false)
         }
     };
+
+    if parsed.missing_uuid > 0 {
+        eprintln!(
+            "[raveld] qwen-code {}: {} record(s) without uuid skipped",
+            c.id, parsed.missing_uuid
+        );
+    }
 
     let save_loaded = |manifest: &mut std::collections::HashMap<String, String>| -> Result<()> {
         let Some(mark) = mark_before(&to, upto) else {
@@ -1827,21 +1904,21 @@ fn sync_qwen_one(
         Ok(())
     };
 
-    if events.is_empty() {
+    if parsed.events.is_empty() {
         save_loaded(manifest)?;
         return Ok(());
     }
 
-    let anns = reader::emojikey_read(&events);
+    let anns = reader::emojikey_read(&parsed.events);
     let transcript_id = format!("qwen-code-{}", c.id);
     if appended {
-        graph::append_transcript(store, &events, &anns, &transcript_id, names)?;
+        graph::append_transcript(store, &parsed.events, &anns, &transcript_id, names)?;
     } else {
-        graph::ingest_transcript(store, &events, &anns, &transcript_id, names)?;
+        graph::ingest_transcript(store, &parsed.events, &anns, &transcript_id, names)?;
     }
     save_loaded(manifest)?;
     st.sessions += 1;
-    st.turns += events.len();
+    st.turns += parsed.events.len();
     Ok(())
 }
 
@@ -2615,7 +2692,7 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
                 push(
                     false,
                     format!(
-                        "qwen-code (machine-wide, not this soul): {} chat(s) on disk have no .cwd.json sidecar and are backed up nowhere: {}",
+                        "qwen-code (machine-wide, not this soul): {} chat(s) on disk are backed up nowhere: {}",
                         unattributed.len(),
                         unattributed.join(", "),
                     ),
@@ -4103,12 +4180,15 @@ mod qwen_code_tests {
     use std::fs;
 
     #[test]
-    fn mirrors_jsonl_and_cwd_sidecar_and_reports_missing_sidecar_without_guessing() {
+    fn mirrors_jsonl_and_sidecars_and_reports_unattributed_without_guessing() {
         let base = std::env::temp_dir().join(format!("ravel-qwen-sync-{}", std::process::id()));
         fs::remove_dir_all(&base).ok();
         let soul = base.join("soul-demo");
+        let other_dir = base.join("unregistered-folder");
         fs::create_dir_all(soul.join(".git")).unwrap();
+        fs::create_dir_all(&other_dir).unwrap();
         let soul_canon = fs::canonicalize(&soul).unwrap();
+        let other_canon = fs::canonicalize(&other_dir).unwrap();
 
         let projects = base.join("qwen-projects");
         let chats = projects.join("-synthetic-slug").join("chats");
@@ -4121,29 +4201,136 @@ mod qwen_code_tests {
             serde_json::json!({"version": 1, "cwd": soul_canon.display().to_string()}).to_string(),
         )
         .unwrap();
+        fs::write(chats.join("sess-good.attribution.json"), r#"{"v":1}"#).unwrap();
+        fs::write(chats.join("sess-good.telemetry.json"), r#"{"big":true}"#).unwrap();
 
-        // A chat with no `.cwd.json` sidecar must be reported in `unattributed`, never guessed.
+        // Missing sidecar -> reported as missing.
         fs::write(chats.join("sess-orphan.jsonl"), fixture).unwrap();
+        // Unreadable sidecar -> reported as unreadable, not missing.
+        fs::write(chats.join("sess-badcwd.jsonl"), fixture).unwrap();
+        fs::write(chats.join("sess-badcwd.cwd.json"), "{broken").unwrap();
+        // Valid sidecar pointing to a folder owned by no registered soul -> reported.
+        fs::write(chats.join("sess-homeless.jsonl"), fixture).unwrap();
+        fs::write(
+            chats.join("sess-homeless.cwd.json"),
+            serde_json::json!({"version": 1, "cwd": other_canon.display().to_string()}).to_string(),
+        )
+        .unwrap();
 
-        let st = sync_qwen_in(&projects, &soul_canon).unwrap();
+        let known = vec![soul_canon.clone()];
+        let st = sync_qwen_in(&projects, &soul_canon, &known).unwrap();
         assert_eq!(st.mirrored, 1);
         assert_eq!(st.sessions, 1);
         assert_eq!(st.turns, 3);
-        assert_eq!(st.unattributed, vec!["sess-orphan".to_string()]);
         assert!(st.failed.is_empty());
+        assert_eq!(st.unattributed.len(), 3);
+        assert!(st.unattributed.iter().any(|u| u.contains("sess-orphan") && u.contains("no .cwd.json")));
+        assert!(st.unattributed.iter().any(|u| u.contains("sess-badcwd") && u.contains("unreadable .cwd.json")));
+        assert!(st.unattributed.iter().any(|u| u.contains("sess-homeless") && u.contains("no registered soul")));
 
         let mirror = soul_canon.join(QWEN_TRANSCRIPTS_SUBDIR);
         assert!(mirror.join("sess-good.jsonl").is_file());
         assert!(mirror.join("sess-good.cwd.json").is_file());
+        assert!(mirror.join("sess-good.attribution.json").is_file());
+        assert!(!mirror.join("sess-good.telemetry.json").exists(), "telemetry.json skipped by design");
         assert!(!mirror.join("sess-orphan.jsonl").exists());
 
         // Second pass with unchanged bytes skips cleanly.
-        let st2 = sync_qwen_in(&projects, &soul_canon).unwrap();
+        let st2 = sync_qwen_in(&projects, &soul_canon, &known).unwrap();
         assert_eq!(st2.mirrored, 0);
         assert_eq!(st2.unchanged, 1);
         assert_eq!(st2.skipped, 1);
         assert_eq!(st2.sessions, 0);
-        assert_eq!(st2.unattributed, vec!["sess-orphan".to_string()]);
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn source_shrink_never_shrinks_mirror() {
+        let base = std::env::temp_dir().join(format!("ravel-qwen-shrink-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let soul = base.join("soul-demo");
+        fs::create_dir_all(soul.join(".git")).unwrap();
+        let soul_canon = fs::canonicalize(&soul).unwrap();
+
+        let projects = base.join("qwen-projects");
+        let chats = projects.join("-synthetic-slug").join("chats");
+        fs::create_dir_all(&chats).unwrap();
+
+        let fixture = include_str!("../tests/fixtures/qwen/sample.jsonl");
+        let src = chats.join("sess-shrink.jsonl");
+        fs::write(&src, fixture).unwrap();
+        fs::write(
+            chats.join("sess-shrink.cwd.json"),
+            serde_json::json!({"version": 1, "cwd": soul_canon.display().to_string()}).to_string(),
+        )
+        .unwrap();
+
+        let known = vec![soul_canon.clone()];
+        let st1 = sync_qwen_in(&projects, &soul_canon, &known).unwrap();
+        assert_eq!(st1.mirrored, 1);
+        let mirror_file = soul_canon.join(QWEN_TRANSCRIPTS_SUBDIR).join("sess-shrink.jsonl");
+        let full_len = fs::metadata(&mirror_file).unwrap().len();
+
+        // Truncate source to its first two lines (prefix of mirror).
+        let shorter: String = fixture.lines().take(2).collect::<Vec<_>>().join("\n") + "\n";
+        fs::write(&src, &shorter).unwrap();
+        assert!(fs::metadata(&src).unwrap().len() < full_len);
+
+        let st2 = sync_qwen_in(&projects, &soul_canon, &known).unwrap();
+        assert_eq!(st2.mirrored, 0);
+        assert_eq!(st2.unchanged, 1);
+        assert!(st2.failed.is_empty());
+        assert_eq!(
+            fs::metadata(&mirror_file).unwrap().len(),
+            full_len,
+            "mirror must never shrink when source truncates"
+        );
+
+        fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn diverged_source_moves_old_mirror_aside_and_records_failure() {
+        let base = std::env::temp_dir().join(format!("ravel-qwen-diverge-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let soul = base.join("soul-demo");
+        fs::create_dir_all(soul.join(".git")).unwrap();
+        let soul_canon = fs::canonicalize(&soul).unwrap();
+
+        let projects = base.join("qwen-projects");
+        let chats = projects.join("-synthetic-slug").join("chats");
+        fs::create_dir_all(&chats).unwrap();
+
+        let fixture = include_str!("../tests/fixtures/qwen/sample.jsonl");
+        let src = chats.join("sess-diverge.jsonl");
+        fs::write(&src, fixture).unwrap();
+        fs::write(
+            chats.join("sess-diverge.cwd.json"),
+            serde_json::json!({"version": 1, "cwd": soul_canon.display().to_string()}).to_string(),
+        )
+        .unwrap();
+
+        let known = vec![soul_canon.clone()];
+        sync_qwen_in(&projects, &soul_canon, &known).unwrap();
+
+        // Rewrite source with completely different bytes (true divergence).
+        let rewritten = r#"{"uuid":"new-001","parentUuid":null,"sessionId":"sess-diverge","timestamp":"2026-01-16T10:00:00Z","type":"user","cwd":"/tmp/example-soul","version":"0.31.1","message":{"role":"user","parts":[{"text":"Rewritten line."}]}}"#;
+        fs::write(&src, format!("{rewritten}\n")).unwrap();
+
+        let st2 = sync_qwen_in(&projects, &soul_canon, &known).unwrap();
+        assert_eq!(st2.mirrored, 1);
+        assert_eq!(st2.failed.len(), 1);
+        assert!(st2.failed[0].contains("diverged"));
+
+        let mirror_dir = soul_canon.join(QWEN_TRANSCRIPTS_SUBDIR);
+        let aside_files: Vec<_> = fs::read_dir(&mirror_dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().starts_with("sess-diverge.jsonl.before-"))
+            .collect();
+        assert_eq!(aside_files.len(), 1, "prior mirror must be moved aside");
+        assert_eq!(fs::read_to_string(aside_files[0].path()).unwrap(), fixture);
 
         fs::remove_dir_all(&base).ok();
     }
