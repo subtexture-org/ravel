@@ -427,7 +427,9 @@ impl Daemon {
             Ok(stats) => {
                 st.last_error = unread_files(stats);
                 let sum = SyncSummary::from(stats);
-                if sum.sessions + sum.agy_sessions + sum.qwen_sessions + sum.claude_ai_conversations > 0 {
+                if sum.sessions + sum.agy_sessions + sum.qwen_sessions + sum.claude_ai_conversations
+                    > 0
+                {
                     self.mark(&soul.id);
                 }
                 st.last = Some(sum);

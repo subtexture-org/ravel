@@ -1853,8 +1853,13 @@ fn sync_qwen_one(
         let old_mark = mark_before(&to, dst_len).unwrap_or(0);
         let aside_name = format!("{}.jsonl.before-{old_mark:016x}", c.id);
         let aside = mirror.join(&aside_name);
-        std::fs::rename(&to, &aside)
-            .with_context(|| format!("preserve diverged mirror {} → {}", to.display(), aside.display()))?;
+        std::fs::rename(&to, &aside).with_context(|| {
+            format!(
+                "preserve diverged mirror {} → {}",
+                to.display(),
+                aside.display()
+            )
+        })?;
         std::fs::copy(&c.source, &to)
             .with_context(|| format!("copy {} → {}", c.source.display(), to.display()))?;
         st.mirrored += 1;
@@ -4224,15 +4229,27 @@ mod qwen_code_tests {
         assert_eq!(st.turns, 3);
         assert!(st.failed.is_empty());
         assert_eq!(st.unattributed.len(), 3);
-        assert!(st.unattributed.iter().any(|u| u.contains("sess-orphan") && u.contains("no .cwd.json")));
-        assert!(st.unattributed.iter().any(|u| u.contains("sess-badcwd") && u.contains("unreadable .cwd.json")));
-        assert!(st.unattributed.iter().any(|u| u.contains("sess-homeless") && u.contains("no registered soul")));
+        assert!(st
+            .unattributed
+            .iter()
+            .any(|u| u.contains("sess-orphan") && u.contains("no .cwd.json")));
+        assert!(st
+            .unattributed
+            .iter()
+            .any(|u| u.contains("sess-badcwd") && u.contains("unreadable .cwd.json")));
+        assert!(st
+            .unattributed
+            .iter()
+            .any(|u| u.contains("sess-homeless") && u.contains("no registered soul")));
 
         let mirror = soul_canon.join(QWEN_TRANSCRIPTS_SUBDIR);
         assert!(mirror.join("sess-good.jsonl").is_file());
         assert!(mirror.join("sess-good.cwd.json").is_file());
         assert!(mirror.join("sess-good.attribution.json").is_file());
-        assert!(!mirror.join("sess-good.telemetry.json").exists(), "telemetry.json skipped by design");
+        assert!(
+            !mirror.join("sess-good.telemetry.json").exists(),
+            "telemetry.json skipped by design"
+        );
         assert!(!mirror.join("sess-orphan.jsonl").exists());
 
         // Second pass with unchanged bytes skips cleanly.
@@ -4269,7 +4286,9 @@ mod qwen_code_tests {
         let known = vec![soul_canon.clone()];
         let st1 = sync_qwen_in(&projects, &soul_canon, &known).unwrap();
         assert_eq!(st1.mirrored, 1);
-        let mirror_file = soul_canon.join(QWEN_TRANSCRIPTS_SUBDIR).join("sess-shrink.jsonl");
+        let mirror_file = soul_canon
+            .join(QWEN_TRANSCRIPTS_SUBDIR)
+            .join("sess-shrink.jsonl");
         let full_len = fs::metadata(&mirror_file).unwrap().len();
 
         // Truncate source to its first two lines (prefix of mirror).
@@ -4327,7 +4346,11 @@ mod qwen_code_tests {
         let aside_files: Vec<_> = fs::read_dir(&mirror_dir)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("sess-diverge.jsonl.before-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("sess-diverge.jsonl.before-")
+            })
             .collect();
         assert_eq!(aside_files.len(), 1, "prior mirror must be moved aside");
         assert_eq!(fs::read_to_string(aside_files[0].path()).unwrap(), fixture);

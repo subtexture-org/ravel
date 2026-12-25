@@ -154,7 +154,9 @@ fn reported_model(record: &Value) -> Option<String> {
 }
 
 fn is_thought_part(part: &Value) -> bool {
-    part.get("thought").and_then(Value::as_bool).unwrap_or(false)
+    part.get("thought")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 
 /// Extract spoken/authored text and tool-result text from `message.parts`,
@@ -310,17 +312,27 @@ mod tests {
         let parsed = parse_transcript(raw).expect("sample fixture should parse");
         assert_eq!(parsed.missing_uuid, 0);
         let events = parsed.events;
-        assert_eq!(events.len(), 3, "system line skipped; user, assistant, tool_result kept");
+        assert_eq!(
+            events.len(),
+            3,
+            "system line skipped; user, assistant, tool_result kept"
+        );
 
         assert_eq!(events[0].role, "user");
         assert_eq!(events[0].wrote, crate::Wrote::Person);
-        assert_eq!(events[0].text.as_deref(), Some("Check the build status please."));
+        assert_eq!(
+            events[0].text.as_deref(),
+            Some("Check the build status please.")
+        );
         assert_eq!(events[0].thinking, None);
 
         assert_eq!(events[1].role, "assistant");
         assert_eq!(events[1].wrote, crate::Wrote::Soul);
         assert_eq!(events[1].model.as_deref(), Some("qwen-example-1"));
-        assert_eq!(events[1].thinking.as_deref(), Some("Let me run the test suite."));
+        assert_eq!(
+            events[1].thinking.as_deref(),
+            Some("Let me run the test suite.")
+        );
         assert_eq!(events[1].text.as_deref(), Some("Running the tests now."));
         assert_eq!(events[1].actions.len(), 1);
         assert_eq!(events[1].actions[0].id, "call-001");
@@ -360,9 +372,13 @@ mod tests {
             .join("tests/fixtures/qwen/does-not-exist.cwd.json");
         assert_eq!(read_cwd_sidecar_checked(&missing), CwdSidecar::Missing);
 
-        let tmp = std::env::temp_dir().join(format!("ravel-qwen-bad-cwd-{}.json", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("ravel-qwen-bad-cwd-{}.json", std::process::id()));
         std::fs::write(&tmp, "{not json").unwrap();
-        assert!(matches!(read_cwd_sidecar_checked(&tmp), CwdSidecar::Unreadable(_)));
+        assert!(matches!(
+            read_cwd_sidecar_checked(&tmp),
+            CwdSidecar::Unreadable(_)
+        ));
         std::fs::remove_file(&tmp).ok();
     }
 }
