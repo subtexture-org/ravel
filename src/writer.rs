@@ -690,6 +690,17 @@ impl Writer {
         }
     }
 
+    /// How raveld reaches the model: the command it runs, or the server's
+    /// host.
+    pub fn via(&self) -> String {
+        match self {
+            Writer::Harness(Harness::ClaudeCode) => "claude -p".into(),
+            Writer::Harness(Harness::Antigravity) => "agy -p".into(),
+            Writer::Harness(h) => h.name().into(),
+            Writer::OpenAiCompatible { url, .. } => host_of(url),
+        }
+    }
+
     /// A writer ready to call, or the reason it cannot be.
     pub fn open(&self, model: &str) -> Result<Box<dyn Llm>> {
         match self {
@@ -891,6 +902,17 @@ impl Llm for OpenAiCompatible {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn via_names_the_command_or_the_server_host() {
+        assert_eq!(Writer::Harness(Harness::ClaudeCode).via(), "claude -p");
+        assert_eq!(Writer::Harness(Harness::Antigravity).via(), "agy -p");
+        let w = Writer::OpenAiCompatible {
+            url: "http://127.0.0.1:8080/v1".into(),
+            keychain: None,
+        };
+        assert_eq!(w.via(), "127.0.0.1");
+    }
 
     #[test]
     fn every_harness_parses_by_name_and_a_stub_refuses_with_its_plan() {

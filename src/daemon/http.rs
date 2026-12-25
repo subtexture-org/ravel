@@ -168,6 +168,7 @@ async fn health(State(d): State<Shared>) -> Json<Value> {
         "passes": d.passes.load(std::sync::atomic::Ordering::Relaxed),
         "memory": d.memory_status(),
         "memory_state": d.memory_state(),
+        "memory_writer": d.memory_writer(),
         "identity": identity_status(&d),
     }))
 }

@@ -101,6 +101,11 @@ impl Daemon {
         }
     }
 
+    /// Who writes the memory, as fields for a page; null when nobody does.
+    pub fn memory_writer(&self) -> serde_json::Value {
+        writer_fields(self.cfg.memory.as_ref())
+    }
+
     /// The memory's state as one word for a UI: off, paused, writing, on.
     pub fn memory_state(&self) -> &'static str {
         if self.cfg.memory.is_none() {
@@ -495,4 +500,40 @@ async fn write_due(d: &Arc<Daemon>, w: &MemoryWriter) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn writer_fields(w: Option<&MemoryWriter>) -> serde_json::Value {
+    let Some(w) = w else {
+        return serde_json::Value::Null;
+    };
+    serde_json::json!({
+        "harness": w.writer.name(),
+        "model": w.model,
+        "via": w.writer.via(),
+        "account": w.writer.account(),
+        "interval_secs": MEMORY_INTERVAL.as_secs(),
+    })
+}
+
+#[cfg(test)]
+mod writer_fields_tests {
+    use super::*;
+    use crate::daemon::config::Reword;
+    use crate::writer::{Harness, Writer};
+
+    #[test]
+    fn no_writer_is_null_and_a_writer_names_harness_model_and_route() {
+        assert!(writer_fields(None).is_null());
+        let w = MemoryWriter {
+            writer: Writer::Harness(Harness::Antigravity),
+            model: "some-model".into(),
+            reword: Reword::Off,
+        };
+        let v = writer_fields(Some(&w));
+        assert_eq!(v["harness"], "antigravity");
+        assert_eq!(v["model"], "some-model");
+        assert_eq!(v["via"], "agy -p");
+        assert_eq!(v["account"], "on the subscription");
+        assert_eq!(v["interval_secs"], MEMORY_INTERVAL.as_secs());
+    }
 }

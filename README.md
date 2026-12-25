@@ -501,7 +501,9 @@ and with what (`busy`, `doing`), how much work finished in the last two hours
 and how much of it failed (`last2h`: totals, 24 five-minute buckets, mean, 95th percentile and
 longest time, and the totals again by kind: `sync`, `memory`, `topology`,
 `import`, `request`), and how big the stores are on disk
-(`store_bytes`, measured every ten minutes). `ok` is false when any soul's
+(`store_bytes`, measured every ten minutes), and who writes the memories
+(`memory_writer`: `harness`, `model`, `via` the command or server host,
+`account`, `interval_secs`; null when no writer is set). `ok` is false when any soul's
 last pass failed or left files unread (listed in `failing`), or when the
 config has problems (`config_problems`).
 
