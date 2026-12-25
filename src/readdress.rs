@@ -1,8 +1,14 @@
-//! Move a store that was written under the old addresses to the soul's own.
+//! Move a store that was written under other addresses to the soul's own.
 //!
-//! The old addresses are the same for every soul's store,
-//! `https://subtexture.org/ravel/…`. A soul's own start with the soul's root,
-//! `https://subtexture.org/{squad}/{user}/ravel/…` ([`crate::names`]).
+//! A soul's addresses start with its root,
+//! `https://subtexture.org/{squad}/{user}/ravel/…` ([`crate::names`]). A store
+//! can hold others in two ways:
+//!
+//! - the bare addresses every store once used, `https://subtexture.org/ravel/…`;
+//!   only addresses under `ravel/` move, since the bare root is shared;
+//! - the soul's earlier root, after the soul changed squad or username; every
+//!   address under that root moves, its soul and owner addresses included,
+//!   since they name the same soul.
 //!
 //! The move builds a second store beside the first, copies every statement
 //! across with its addresses changed, describes each graph, checks the two
@@ -11,11 +17,12 @@
 //! owner's call.
 //!
 //! Only addresses change. Text is never touched, so a turn that quotes an
-//! old address still quotes it. The memory graph is not copied: it is
-//! rebuilt from the soul's memory logs under its new name.
+//! old address still quotes it. The old memory and recent-turns graphs are
+//! not copied, nor their descriptions: both are rebuilt under the new names,
+//! from the soul's memory logs and its transcripts.
 
 use crate::graph::{self, GraphKind};
-use crate::names::{Names, OLD_MEMORY_GRAPH};
+use crate::names::{Names, BARE_ROOT, MEMORY_GRAPH, OLD_MEMORY_GRAPH, RECENT_GRAPH};
 use anyhow::{bail, Context, Result};
 use oxigraph::model::{GraphName, NamedNode, NamedOrBlankNode, Quad, Term, Triple};
 use oxigraph::store::Store;
@@ -25,14 +32,32 @@ use std::path::{Path, PathBuf};
 /// Beside the store while it is being built; a leftover one is from a run
 /// that was stopped, and is rebuilt from nothing.
 const BUILDING: &str = "oxigraph.readdressing";
-/// What the old store is renamed to.
+/// What the old store is renamed to after a move off the bare addresses.
 pub const KEPT: &str = "oxigraph.before-0.10-addresses";
+
+/// What the old store is renamed to after a move off an earlier root:
+/// `oxigraph.before-{squad}-{user}` of that root.
+fn kept_name(old_base: &str) -> String {
+    let root = old_base
+        .strip_prefix(BARE_ROOT)
+        .and_then(|r| r.strip_suffix("ravel/"))
+        .unwrap_or("");
+    if root.is_empty() {
+        KEPT.to_string()
+    } else {
+        format!(
+            "oxigraph.before-{}",
+            root.trim_end_matches('/').replace('/', "-")
+        )
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Moved {
     /// Statements copied, addresses changed.
     pub copied: usize,
-    /// Statements of the old memory graph, left out and rebuilt from the logs.
+    /// Statements of the old memory and recent-turns graphs and their
+    /// descriptions, left out and rebuilt.
     pub memory_left_out: usize,
     /// Transcript graphs, each now described.
     pub graphs: usize,
@@ -46,22 +71,32 @@ fn sibling(store_dir: &Path, name: &str) -> PathBuf {
     store_dir.with_file_name(name)
 }
 
-/// True when the store still holds graphs under the old addresses and this
-/// soul's addresses are different ones.
-pub fn is_old(store: &Store, names: &Names) -> Result<bool> {
-    let old = Names::bare();
-    if names == &old {
-        return Ok(false);
-    }
-    let old_prefix = old.graph_prefix();
+/// Every `…/ravel/` base a named graph of the store sits under that is not
+/// this soul's own.
+pub fn old_bases(store: &Store, names: &Names) -> Result<BTreeSet<String>> {
+    let own = names.base();
+    let mut out = BTreeSet::new();
     for g in store.named_graphs() {
         if let NamedOrBlankNode::NamedNode(n) = g? {
-            if n.as_str().starts_with(&old_prefix) {
-                return Ok(true);
+            let n = n.as_str();
+            if n.starts_with(&own) || !n.starts_with(BARE_ROOT) {
+                continue;
+            }
+            if let Some(i) = n.find("ravel/NamedGraph/") {
+                out.insert(n[..i + "ravel/".len()].to_string());
             }
         }
     }
-    Ok(false)
+    Ok(out)
+}
+
+/// True when the store holds graphs under addresses that are not this
+/// soul's. A repo with no squad and username keeps the bare ones.
+pub fn is_old(store: &Store, names: &Names) -> Result<bool> {
+    if names == &Names::bare() {
+        return Ok(false);
+    }
+    Ok(!old_bases(store, names)?.is_empty())
 }
 
 /// Open a soul's store read-write, moving it to the soul's addresses first
@@ -118,16 +153,41 @@ fn turns(store: &Store) -> Result<usize> {
 
 /// The move itself. `store_dir` must not be open anywhere in this process.
 pub fn move_store(store_dir: &Path, names: &Names) -> Result<Moved> {
-    let old_base = Names::bare().base();
-    let new_base = names.base();
-    if old_base == new_base {
+    if names == &Names::bare() {
         bail!(
             "{} has no squad and username; its addresses do not move",
             store_dir.display()
         );
     }
+    let old = graph::open_read_only(store_dir)?;
+    let bases = old_bases(&old, names)?;
+    let old_base = match bases.len() {
+        0 => bail!(
+            "{}: every graph is already under {}",
+            store_dir.display(),
+            names.base()
+        ),
+        1 => bases.into_iter().next().unwrap_or_default(),
+        _ => bail!(
+            "{}: graphs sit under more than one other address ({}); ravel moves one at a time \
+             and will not guess which came first",
+            store_dir.display(),
+            bases.into_iter().collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let bare = old_base == Names::bare().base();
+    // From the bare addresses only `ravel/` moves; from an earlier root, the
+    // whole root does.
+    let (from, to) = if bare {
+        (old_base.clone(), names.base())
+    } else {
+        (
+            old_base.trim_end_matches("ravel/").to_string(),
+            names.root().to_string(),
+        )
+    };
     let building = sibling(store_dir, BUILDING);
-    let kept = sibling(store_dir, KEPT);
+    let kept = sibling(store_dir, &kept_name(&old_base));
     if kept.exists() {
         bail!(
             "{} already exists: an earlier move kept the old store there, and this one will not \
@@ -140,9 +200,21 @@ pub fn move_store(store_dir: &Path, names: &Names) -> Result<Moved> {
             .with_context(|| format!("clear the half-built {}", building.display()))?;
     }
 
+    // The soul's own address ends in its username, so a renamed soul's is
+    // mapped whole: `{old root}soul/Soul/{old name}` to the new one.
+    let old_soul = (!bare).then(|| {
+        let old_name = from.trim_end_matches('/').rsplit('/').next().unwrap_or("");
+        format!("{from}soul/Soul/{old_name}")
+    });
+    let new_soul = names.owner();
     let iri = |n: NamedNode| -> NamedNode {
-        match n.as_str().strip_prefix(&old_base) {
-            Some(rest) => NamedNode::new_unchecked(format!("{new_base}{rest}")),
+        if let (Some(o), Some(new)) = (&old_soul, &new_soul) {
+            if n.as_str() == o {
+                return NamedNode::new_unchecked(new.clone());
+            }
+        }
+        match n.as_str().strip_prefix(&from) {
+            Some(rest) => NamedNode::new_unchecked(format!("{to}{rest}")),
             None => n,
         }
     };
@@ -167,8 +239,16 @@ pub fn move_store(store_dir: &Path, names: &Names) -> Result<Moved> {
         }
     }
 
-    let old = graph::open_read_only(store_dir)?;
-    let old_memory = format!("{old_base}NamedGraph/{OLD_MEMORY_GRAPH}");
+    let rebuilt: Vec<String> = [OLD_MEMORY_GRAPH, MEMORY_GRAPH, RECENT_GRAPH]
+        .iter()
+        .map(|g| format!("{old_base}NamedGraph/{g}"))
+        .collect();
+    let left_out = |q: &Quad| -> bool {
+        let in_rebuilt = matches!(&q.graph_name, GraphName::NamedNode(g) if rebuilt.iter().any(|r| r == g.as_str()));
+        let describes_rebuilt = q.graph_name == GraphName::DefaultGraph
+            && matches!(&q.subject, NamedOrBlankNode::NamedNode(n) if rebuilt.iter().any(|r| r == n.as_str()));
+        in_rebuilt || describes_rebuilt
+    };
     let turns_before = turns(&old)?;
 
     let new = graph::open(&building)?;
@@ -182,7 +262,7 @@ pub fn move_store(store_dir: &Path, names: &Names) -> Result<Moved> {
                 Ok(q) => q,
                 Err(e) => return Some(Err(anyhow::Error::from(e))),
             };
-            if matches!(&q.graph_name, GraphName::NamedNode(g) if g.as_str() == old_memory) {
+            if left_out(&q) {
                 memory_left_out += 1;
                 return None;
             }
@@ -207,9 +287,13 @@ pub fn move_store(store_dir: &Path, names: &Names) -> Result<Moved> {
         loader.load_ok_quads::<anyhow::Error, anyhow::Error>(moved)?;
         loader.commit()?;
     }
-    for g in &graphs {
-        let g = NamedNode::new(g)?;
-        graph::describe_graph(&new, names, &g, GraphKind::Transcript)?;
+    // Graphs under the bare addresses were never described. Those under an
+    // earlier root were, and their descriptions moved with them.
+    if bare {
+        for g in &graphs {
+            let g = NamedNode::new(g)?;
+            graph::describe_graph(&new, names, &g, GraphKind::Transcript)?;
+        }
     }
     new.flush()?;
 
@@ -328,6 +412,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Every statement, in any graph, that names an address under a soul
+    /// root other than `own`: the subject, the graph, or an object.
+    fn other_roots(own: &str) -> String {
+        format!(
+            "{{ GRAPH ?g {{ ?s ?p ?o }} }} UNION {{ ?s ?p ?o }} FILTER((REGEX(STR(?s), \"^https://subtexture.org/[^/]+/[^/]+/ravel/\") && !STRSTARTS(STR(?s), \"{own}\")) || (BOUND(?g) && !STRSTARTS(STR(?g), \"{own}\")) || (isIRI(?o) && REGEX(STR(?o), \"^https://subtexture.org/[^/]+/[^/]+/(ravel|soul)/\") && !STRSTARTS(STR(?o), \"https://subtexture.org/ontology/\") && !STRSTARTS(STR(?o), \"{own}\")))"
+        )
+    }
+
     /// The move on a copy of a real soul's `.lex/repo.yml` and `.ravel/`,
     /// never on the soul itself:
     /// `RAVEL_TRIAL_REPO=<copy> cargo test --release real_store_move -- --ignored --nocapture`
@@ -379,6 +471,13 @@ mod tests {
                 ))
             );
             println!("  old addresses     {}", one("SELECT (COUNT(*) AS ?n) WHERE { GRAPH ?g { ?s ?p ?o } FILTER(STRSTARTS(STR(?s), \"https://subtexture.org/ravel/\")) }"));
+            println!(
+                "  other roots       {}",
+                one(&format!(
+                    "SELECT (COUNT(*) AS ?n) WHERE {{ {} }}",
+                    other_roots(names.root())
+                ))
+            );
         };
         {
             let s = graph::open_read_only(&store_dir).unwrap();
@@ -391,6 +490,18 @@ mod tests {
             t.elapsed().as_secs_f64()
         );
         counts(&s, "AFTER");
+        let own = names.root();
+        for r in graph::query_rows(
+            &s,
+            &format!(
+                "SELECT ?s ?p ?o ?g WHERE {{ {} }} LIMIT 6",
+                other_roots(own)
+            ),
+        )
+        .unwrap()
+        {
+            println!("  left: {r:?}");
+        }
         // What an outside caller sees: base names, and a short address read
         // against this soul's root.
         let p = "PREFIX subtexture: <https://subtexture.org/ontology/subtexture/> PREFIX ravel: <https://subtexture.org/ontology/ravel/>";
@@ -407,6 +518,100 @@ mod tests {
             let rows: Vec<_> = sols.map(|r| r.unwrap()).collect();
             println!("  outside: {label} = {}  ({:.2}s)", rows[0].iter().map(|(_, v)| v.to_string()).collect::<String>(), t.elapsed().as_secs_f64());
         }
+    }
+
+    const RENAMED: &str = r#"
+<https://subtexture.org/oldsquad/oldname/ravel/Turn/t1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://subtexture.org/ontology/ravel/Turn> <https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/a> .
+<https://subtexture.org/oldsquad/oldname/ravel/Turn/t1> <https://subtexture.org/ontology/ravel/text> "see <https://subtexture.org/oldsquad/oldname/ravel/Turn/t0>" <https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/a> .
+<https://subtexture.org/oldsquad/oldname/ravel/Turn/t1> <https://subtexture.org/ontology/ravel/claimedSenderSoul> <https://subtexture.org/oldsquad/peer/soul/Soul/peer> <https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/a> .
+<https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://subtexture.org/ontology/ravel/TranscriptGraph> .
+<https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/a> <https://subtexture.org/ontology/ravel/owner> <https://subtexture.org/oldsquad/oldname/soul/Soul/oldname> .
+<https://subtexture.org/oldsquad/oldname/ravel/Memory/0-1> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://subtexture.org/ontology/ravel/Memory> <https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/optmem> .
+<https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/optmem> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://subtexture.org/ontology/ravel/MemoryGraph> .
+<https://subtexture.org/oldsquad/oldname/ravel/Turn/t1> <https://subtexture.org/ontology/ravel/listed> "1" <https://subtexture.org/oldsquad/oldname/ravel/NamedGraph/recent> .
+<https://subtexture.org/newsquad/newname/ravel/Turn/t2> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://subtexture.org/ontology/ravel/Turn> <https://subtexture.org/newsquad/newname/ravel/NamedGraph/b> .
+"#;
+
+    #[test]
+    fn a_renamed_soul_moves_off_its_earlier_root() {
+        let dir = scratch("renamed");
+        let store_dir = dir.join("oxigraph");
+        {
+            let s = graph::open(&store_dir).unwrap();
+            s.load_from_reader(RdfFormat::NQuads, RENAMED.as_bytes())
+                .unwrap();
+            s.flush().unwrap();
+        }
+        let names = Names::new("newsquad", "newname").unwrap();
+        {
+            let s = graph::open_read_only(&store_dir).unwrap();
+            assert!(is_old(&s, &names).unwrap());
+            assert_eq!(
+                old_bases(&s, &names)
+                    .unwrap()
+                    .into_iter()
+                    .collect::<Vec<_>>(),
+                vec!["https://subtexture.org/oldsquad/oldname/ravel/".to_string()]
+            );
+        }
+        let moved = move_store(&store_dir, &names).unwrap();
+        assert_eq!(moved.turns, 2);
+        // The old memory graph, its description and the old recent list.
+        assert_eq!(moved.memory_left_out, 3);
+        assert_eq!(moved.copied, 6);
+        assert!(moved.kept.ends_with("oxigraph.before-oldsquad-oldname"));
+        assert!(moved.kept.join("CURRENT").exists(), "the old store is kept");
+
+        let s = graph::open(&store_dir).unwrap();
+        assert!(!is_old(&s, &names).unwrap());
+        let dump: Vec<String> = s.iter().map(|q| q.unwrap().to_string()).collect();
+        let text = "\"see <https://subtexture.org/oldsquad/oldname/ravel/Turn/t0>\"";
+        for line in &dump {
+            assert!(
+                !line.replace(text, "").contains("/oldsquad/oldname/"),
+                "old address left in: {line}"
+            );
+        }
+        // Text keeps its words; another soul's address stays its own.
+        assert!(dump.iter().any(|l| l.contains(text)));
+        assert!(dump
+            .iter()
+            .any(|l| l.contains("<https://subtexture.org/oldsquad/peer/soul/Soul/peer>")));
+        // The description moved, its owner with it.
+        assert!(dump.iter().any(|l| l.contains(
+            "<https://subtexture.org/newsquad/newname/ravel/NamedGraph/a> <https://subtexture.org/ontology/ravel/owner> <https://subtexture.org/newsquad/newname/soul/Soul/newname>"
+        )));
+        // The graph already under the new root is untouched.
+        assert!(dump
+            .iter()
+            .any(|l| l.contains("<https://subtexture.org/newsquad/newname/ravel/NamedGraph/b>")));
+        assert!(!dump.iter().any(|l| l.contains("NamedGraph/optmem")));
+        assert!(!dump.iter().any(|l| l.contains("NamedGraph/recent")));
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_other_roots_are_refused_not_guessed() {
+        let dir = scratch("tworoots");
+        let store_dir = dir.join("oxigraph");
+        {
+            let s = graph::open(&store_dir).unwrap();
+            s.load_from_reader(
+                RdfFormat::NQuads,
+                format!(
+                    "{RENAMED}<https://subtexture.org/x/y/ravel/Turn/t9> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://subtexture.org/ontology/ravel/Turn> <https://subtexture.org/x/y/ravel/NamedGraph/c> .\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+            s.flush().unwrap();
+        }
+        let names = Names::new("newsquad", "newname").unwrap();
+        let e = move_store(&store_dir, &names).unwrap_err();
+        assert!(format!("{e}").contains("more than one"), "{e}");
+        assert!(!dir.join("oxigraph.before-oldsquad-oldname").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
