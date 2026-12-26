@@ -772,18 +772,37 @@ fn edit_souls(file: &Path, dir: &Path, add: bool) -> Result<bool> {
     if let Some(parent) = file.parent() {
         std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
-    std::fs::write(file, edited).with_context(|| format!("write {}", file.display()))?;
-    // Read back, so a file the edit left wrong is said now, not at the next
-    // start of raveld.
-    let now = DaemonConfig::load_from(file)?
-        .souls
-        .iter()
-        .any(|p| same_dir(p, dir));
-    anyhow::ensure!(
-        now == add,
-        "{}: the edit did not take; the file is left as written, check it by hand",
-        file.display()
-    );
+    // Written beside the real file and loaded there first: only an edit that
+    // loads and lists the souls as asked replaces the config, by rename, so a
+    // bad edit never reaches the file raveld reads.
+    // load_from picks the format by extension, so the copy keeps it.
+    let ext = file.extension().and_then(|e| e.to_str()).unwrap_or("yml");
+    let tmp = file.with_extension(format!("ravel-edit.{ext}"));
+    finish_edit(file, &tmp, &edited, dir, add)
+}
+
+fn finish_edit(file: &Path, tmp: &Path, edited: &str, dir: &Path, add: bool) -> Result<bool> {
+    std::fs::write(tmp, edited).with_context(|| format!("write {}", tmp.display()))?;
+    let check = DaemonConfig::load_from(tmp).map(|c| c.souls.iter().any(|p| same_dir(p, dir)));
+    match check {
+        Ok(now) if now == add => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(tmp);
+            anyhow::bail!(
+                "{}: the edit did not list the souls as asked, so the file is unchanged",
+                file.display()
+            );
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(tmp);
+            return Err(e.context(format!(
+                "{}: the edited file would not load, so the file is unchanged",
+                file.display()
+            )));
+        }
+    }
+    std::fs::rename(tmp, file)
+        .with_context(|| format!("replace {} with {}", file.display(), tmp.display()))?;
     Ok(true)
 }
 
@@ -816,7 +835,22 @@ fn yaml_item(l: &str) -> Option<&str> {
 
 fn yaml_souls(text: &str, dir: &str, add: bool, file: &Path) -> Result<String> {
     let lines: Vec<&str> = text.lines().collect();
-    let start = lines.iter().position(|l| l.trim_end() == "souls:");
+    let key = lines.iter().position(|l| l.starts_with("souls:"));
+    // `souls:` alone or with a comment opens a block; an inline list is not
+    // edited by line.
+    let start = match key {
+        Some(i) => {
+            let rest = lines[i]["souls:".len()..].trim();
+            anyhow::ensure!(
+                rest.is_empty() || rest.starts_with('#'),
+                "{}: souls is written on one line; write it as a block list (one `  - path` \
+                 per line) and run this again",
+                file.display()
+            );
+            Some(i)
+        }
+        None => None,
+    };
     let Some(start) = start else {
         if !add {
             return Ok(text.to_string());
@@ -926,6 +960,35 @@ mod soul_list_tests {
         let t = std::fs::read_to_string(&f).unwrap();
         assert!(t.starts_with("# mine"), "{t}");
         assert!(DaemonConfig::load_from(&f).unwrap().souls.is_empty());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn a_commented_souls_key_is_edited_and_an_inline_list_left_alone() {
+        let d = scratch("yaml-shapes");
+        let f = d.join("config.yml");
+        let a = d.join("a");
+        let b = d.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::write(&f, format!("souls:  # mine\n  - {}\n", a.display())).unwrap();
+        assert!(add_soul(&f, &b).unwrap());
+        assert_eq!(DaemonConfig::load_from(&f).unwrap().souls.len(), 2);
+        let inline = format!("souls: [{}]\n", a.display());
+        std::fs::write(&f, &inline).unwrap();
+        let e = add_soul(&f, &b).expect_err("an inline list is not edited by line");
+        assert!(format!("{e}").contains("one line"), "{e}");
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            inline,
+            "the file is unchanged"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains("ravel-edit"))
+            .collect();
+        assert!(leftovers.is_empty(), "no edit copy is left beside it");
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

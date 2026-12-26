@@ -109,24 +109,30 @@ pub fn open_current(repo: &Path, names: &Names) -> Result<Store> {
 fn open_current_in(repo: &Path, names: &Names, shared: bool) -> Result<Store> {
     let store_dir = repo.join(crate::sync::STORE_SUBDIR);
     let store = graph::open(&store_dir)?;
-    // A store found current stays current: nothing writes old addresses.
-    // Checked once per store per process, not on every open.
-    static CURRENT: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
-        std::sync::OnceLock::new();
+    // A store found current under these names stays current: nothing writes
+    // old addresses. Checked once per store and root per process, not on every
+    // open; keyed by the root too, so a soul whose squad or username changes
+    // while raveld runs is checked again and refused below, before any turn is
+    // written under the new root.
+    type Seen = std::collections::HashSet<(PathBuf, String)>;
+    static CURRENT: std::sync::OnceLock<std::sync::Mutex<Seen>> = std::sync::OnceLock::new();
     let current = CURRENT.get_or_init(Default::default);
-    if current.lock().is_ok_and(|s| s.contains(&store_dir)) {
+    let key = (store_dir.clone(), names.base());
+    if current.lock().is_ok_and(|s| s.contains(&key)) {
         return Ok(store);
     }
     if !is_old(&store, names)? {
         if let Ok(mut s) = current.lock() {
-            s.insert(store_dir.clone());
+            s.insert(key);
         }
         return Ok(store);
     }
     // A shared handle may be open in another thread, and RocksDB writes and
     // removes files by folder name: moving the folder under it would leave
     // the moved store missing files. raveld moves stores at start instead,
-    // before it shares any handle ([`move_if_old`]).
+    // before it shares any handle ([`move_if_old`]). A `ravel` command run
+    // beside a live raveld never gets this far: its read-write `graph::open`
+    // above fails on the store's RocksDB LOCK, which raveld holds.
     if shared {
         bail!(
             "{}: the store is under other addresses and must move to {}; raveld moves a store \
@@ -652,6 +658,39 @@ mod tests {
         // Unshared, the same store moves.
         drop(open_current_in(&repo, &names, false).unwrap());
         assert!(sibling(&store_dir, "oxigraph.before-oldsquad-oldname").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_soul_renamed_while_raveld_runs_is_checked_again() {
+        let dir = scratch("renamed-live");
+        let repo = dir.join("soul");
+        let store_dir = repo.join(crate::sync::STORE_SUBDIR);
+        std::fs::create_dir_all(repo.join(".lex")).unwrap();
+        std::fs::create_dir_all(store_dir.parent().unwrap()).unwrap();
+        let yml = repo.join(".lex/repo.yml");
+        std::fs::write(&yml, "squad: oldsquad\nusername: oldname\n").unwrap();
+        // Only the lines under the old root, so the store starts current.
+        let old_only: String = RENAMED
+            .lines()
+            .filter(|l| !l.contains("/newsquad/newname/"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        {
+            let s = graph::open(&store_dir).unwrap();
+            s.load_from_reader(RdfFormat::NQuads, old_only.as_bytes())
+                .unwrap();
+            s.flush().unwrap();
+        }
+        let before = Names::for_soul(&repo).unwrap();
+        drop(open_current_in(&repo, &before, true).expect("current under its own names"));
+        std::fs::write(&yml, "squad: newsquad\nusername: newname\n").unwrap();
+        let after = Names::for_soul(&repo).unwrap();
+        let e = open_current_in(&repo, &after, true)
+            .err()
+            .expect("a rename while running must reach the check");
+        assert!(!sibling(&store_dir, "oxigraph.before-oldsquad-oldname").exists());
+        assert!(format!("{e}").contains("restart raveld"), "{e}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

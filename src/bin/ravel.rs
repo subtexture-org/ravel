@@ -183,10 +183,16 @@ fn harnesses() -> Result<()> {
 fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
     use ravel::daemon::config::{self, SoulList};
     let given = config::expand_tilde(dir);
-    let dir = given
-        .canonicalize()
-        .with_context(|| format!("{}: no such folder", given.display()))?;
+    // A soul whose folder was moved or deleted can still be taken out, by the
+    // path as given.
+    let dir = match given.canonicalize() {
+        Ok(d) => d,
+        Err(_) if !add => given.clone(),
+        Err(e) => return Err(e).with_context(|| format!("{}: no such folder", given.display())),
+    };
     let list = config::soul_list();
+    // Whether raveld's soul list may have changed: --restart restarts only then.
+    let changed;
     if add {
         if !dir.join(".lex/repo.yml").is_file() || !config::is_soul(&dir) {
             anyhow::bail!(
@@ -208,6 +214,9 @@ fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
         std::fs::create_dir_all(&pocket).with_context(|| format!("create {}", pocket.display()))?;
         match &list {
             SoulList::Registry(f) if config::registry_lists(f, &dir)? => {
+                // subtexture init registers a soul and then asks for a
+                // restart, so raveld reads the registry it just changed.
+                changed = true;
                 println!(
                     "{}: served from {}; ravel adds no line",
                     dir.display(),
@@ -215,6 +224,7 @@ fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
                 );
             }
             SoulList::Registry(f) => {
+                changed = false;
                 println!(
                     "{}: .ravel/ is ready. raveld serves the soul repos in {}, and it is not \
                      there yet: `subtexture init {}` adds it (ravel never writes that file)",
@@ -224,7 +234,8 @@ fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
                 );
             }
             SoulList::Config(f) => {
-                if config::add_soul(f, &dir)? {
+                changed = config::add_soul(f, &dir)?;
+                if changed {
                     println!("{}: added to souls in {}", dir.display(), f.display());
                 } else {
                     println!("{}: already in souls in {}", dir.display(), f.display());
@@ -239,7 +250,8 @@ fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
                 dir.display()
             ),
             SoulList::Config(f) => {
-                if config::remove_soul(f, &dir)? {
+                changed = config::remove_soul(f, &dir)?;
+                if changed {
                     println!(
                         "{}: removed from souls in {}; its .ravel/ is left as it is",
                         dir.display(),
@@ -250,6 +262,9 @@ fn store_edit(add: bool, dir: &str, restart: bool) -> Result<()> {
                 }
             }
         }
+    }
+    if !changed {
+        return Ok(());
     }
     if restart {
         let code = std::process::Command::new(ravel::client::raveld_binary())
