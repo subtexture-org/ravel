@@ -69,7 +69,7 @@ ravel
 # raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.6, 2 passes, on http://127.0.0.1:7402
 #   memory: written by claude-code (claude-haiku-5-5) on the subscription, every 10 min
 #   my-squad/ada  /home/me/souls/ada
-#       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s)
+#       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s); qwen-code 0 session(s)
 #       addresses start https://subtexture.org/my-squad/ada/ravel/
 #       memory 2026-01-15 09:20: 2 notes and 3 merges from 12 turns
 
@@ -124,9 +124,10 @@ with Subtexture set up, and caps itself: past 100 MB, raveld keeps the
 newest 50 MB.
 
 A soul's addresses come from the squad and username in its `.lex/repo.yml`.
-When either changes, restart raveld: it moves the soul's store to the new
-addresses as it starts, and keeps the old store beside it, named for the old
-squad and username (`oxigraph.before-<squad>-<username>`). Until then raveld
+When either changes, run `ravel daemon restart`: raveld moves the soul's store
+(`.ravel/_ignore/oxigraph/`) to the new addresses as it starts, and keeps the
+old store beside it as `.ravel/_ignore/oxigraph.before-<squad>-<username>`,
+named for the old squad and username. Until then raveld
 stops passing that soul and says why in `ravel store list` and on
 `/ravel/health`, so no turn is written under the new addresses before the move.
 

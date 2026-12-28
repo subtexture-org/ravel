@@ -93,8 +93,8 @@ and writes nothing.
 With it, raveld looks at every soul every ten minutes. For each soul whose
 transcripts gained turns, it:
 
-1. Reads the turns the memory has not read yet, from Claude Code, Antigravity
-   and the Claude desktop app, as one timeline in time order.
+1. Reads the turns the memory has not read yet, from Claude Code, Antigravity,
+   Qwen Code and the Claude desktop app, as one timeline in time order.
 2. Leaves anything younger than 30 minutes for later, so a conversation still
    going on is not noted halfway through.
 3. Waits until the rest fills a stretch, about 24,000 characters of
@@ -113,7 +113,7 @@ every soul's memory was first built: 38,537 notes across 20 souls, October
 2026. One soul gets at most 60 model calls per pass, so a long catch-up never
 holds the others back; it carries on in the next pass.
 
-**It runs on your subscription.** The writer is the harness's own command
+**It runs on your subscription.** A harness writer is the harness's own command
 line, run with no tools, no settings and no project. For Claude Code that is
 `claude -p`. The API key is removed from its environment, and a call that used
 one anyway is refused.
@@ -184,7 +184,9 @@ Claude Code and Antigravity are built, and so is any model server that speaks
 the OpenAI chat API (`writer = "openai-compatible"`, a local server or a hosted
 one); the README's memory section shows the settings. Codex, Gemini CLI and
 Hermes are named: set one as `writer` and raveld refuses by name, saying what
-that harness still needs. The list lives in `src/writer.rs`.
+that harness still needs. The list lives in `src/writer.rs`. A model server is
+not a harness and sits outside these five: it needs no login, and a hosted one
+takes its key from the keychain only.
 
 ### What the writer is shown
 
@@ -247,8 +249,8 @@ OPTMEM_MEMO=~/repos/VictorTaelin/OptMem/memo \
 Every turn in a soul's store records the model behind it, so you can ask which
 model a soul was running on any day:
 
-- `ravel:model` is the model a Claude Code reply reports. The API writes it on
-  every reply, so it is the model that actually answered.
+- `ravel:model` is the model a Claude Code or Qwen Code reply reports. Each
+  writes it on every reply, so it is the model that actually answered.
 - `ravel:modelSetting` is Antigravity's model setting. Antigravity does not name
   a model on its replies; it announces each change of setting, and ravel carries
   the last one forward through the conversation.
