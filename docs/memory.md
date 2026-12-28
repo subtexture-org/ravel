@@ -180,9 +180,11 @@ can do five things:
 4. run with no tools, no project instructions and no hooks;
 5. keep its own session files out of the folders ravel reads transcripts from.
 
-Claude Code is built. Codex, Gemini CLI, Antigravity and Hermes are named: set
-one as `writer` and raveld refuses by name, saying what that harness still
-needs. The list lives in `src/writer.rs`.
+Claude Code and Antigravity are built, and so is any model server that speaks
+the OpenAI chat API (`writer = "openai-compatible"`, a local server or a hosted
+one); the README's memory section shows the settings. Codex, Gemini CLI and
+Hermes are named: set one as `writer` and raveld refuses by name, saying what
+that harness still needs. The list lives in `src/writer.rs`.
 
 ### What the writer is shown
 

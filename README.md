@@ -1,8 +1,8 @@
 # ravel
 
 ravel keeps every conversation an agent has and turns it into a graph you can
-query. It watches the transcript files that Claude Code and Gemini/Antigravity
-write, imports Claude desktop (claude.ai) data exports, copies each into the
+query. It watches the transcript files that Claude Code, Gemini/Antigravity
+and Qwen Code write, imports Claude desktop (claude.ai) data exports, copies each into the
 agent's own repository, and projects the copy into an RDF 1.2 graph beside it.
 The bytes are canonical; the graph is a projection of them and can always be
 rebuilt.
@@ -122,6 +122,13 @@ The same verbs work as `raveld <verb>`. Day to day nobody types them: any
 `~/.config/ravel/raveld.log`, or `~/.local/state/subtexture/logs/raveld.log`
 with Subtexture set up, and caps itself: past 100 MB, raveld keeps the
 newest 50 MB.
+
+A soul's addresses come from the squad and username in its `.lex/repo.yml`.
+When either changes, restart raveld: it moves the soul's store to the new
+addresses as it starts, and keeps the old store beside it, named for the old
+squad and username (`oxigraph.before-<squad>-<username>`). Until then raveld
+stops passing that soul and says why in `ravel store list` and on
+`/ravel/health`, so no turn is written under the new addresses before the move.
 
 ## Importing Claude desktop history
 
