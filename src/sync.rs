@@ -1985,7 +1985,10 @@ struct HermesLoaded {
 
 /// The Hermes databases a soul's sessions can be in, with whether each is the
 /// soul's own home: `<soul>/.hermes/state.db`, then `~/.hermes/state.db` and
-/// every `~/.hermes/profiles/*/state.db`. Only files that exist are returned.
+/// every `~/.hermes/profiles/*/state.db`. Only files that exist are returned,
+/// each once. A home is the soul's own only when its file really is inside the
+/// soul's folder: a `.hermes` that links to a machine home holds other souls'
+/// sessions too, so it is read as a machine home.
 pub fn hermes_databases_for(repo: &Path) -> Vec<(PathBuf, bool)> {
     let mut out = vec![(repo.join(".hermes").join("state.db"), true)];
     if let Some(home) = std::env::var_os("HOME") {
@@ -1998,34 +2001,77 @@ pub fn hermes_databases_for(repo: &Path) -> Vec<(PathBuf, bool)> {
         out.extend(profiles.into_iter().map(|p| (p, false)));
     }
     out.retain(|(p, _)| p.is_file());
-    out
+    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut seen = std::collections::HashSet::new();
+    out.into_iter()
+        .filter_map(|(p, _)| {
+            let real = p.canonicalize().unwrap_or_else(|_| p.clone());
+            let own = real.starts_with(&repo_canon);
+            seen.insert(real).then_some((p, own))
+        })
+        .collect()
 }
 
 /// The sessions in `db` that are this soul's: every session of its own home,
-/// and in a machine home the sessions that ran in the soul's folder.
+/// and in a machine home the sessions that ran in the soul's folder or
+/// anywhere under it.
 fn hermes_sessions_of(db: &Path, own: bool, repo: &Path) -> Result<Vec<crate::hermes::Session>> {
-    let conn = crate::hermes::open(db)?;
-    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
-    Ok(crate::hermes::sessions(&conn)?
-        .into_iter()
-        .filter(|s| {
-            own || s.cwd.as_ref().is_some_and(|c| {
-                let p = PathBuf::from(c);
-                p.canonicalize().unwrap_or(p) == repo_canon
-            })
-        })
-        .collect())
+    Ok(hermes_sessions_split(db, own, repo)?.0)
 }
 
-/// This soul's Hermes sessions, each with the database it is in.
-pub fn hermes_sessions_for(repo: &Path) -> Result<Vec<(PathBuf, crate::hermes::Session)>> {
-    let mut out = Vec::new();
-    for (db, own) in hermes_databases_for(repo) {
-        for s in hermes_sessions_of(&db, own, repo)? {
-            out.push((db.clone(), s));
+/// The sessions of `db` that are this soul's, and the ids of those Hermes
+/// recorded no folder for. A session with no folder in a machine home can be
+/// given to no soul.
+fn hermes_sessions_split(
+    db: &Path,
+    own: bool,
+    repo: &Path,
+) -> Result<(Vec<crate::hermes::Session>, Vec<String>)> {
+    let conn = crate::hermes::open(db)?;
+    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let mut mine = Vec::new();
+    let mut no_folder = Vec::new();
+    for s in crate::hermes::sessions(&conn)? {
+        let cwd = s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        if own {
+            mine.push(s);
+        } else if let Some(c) = cwd {
+            let p = PathBuf::from(c);
+            if p.canonicalize().unwrap_or(p).starts_with(&repo_canon) {
+                mine.push(s);
+            }
+        } else {
+            no_folder.push(s.id);
         }
     }
-    Ok(out)
+    Ok((mine, no_folder))
+}
+
+/// What status says about Hermes for one soul.
+#[derive(Debug, Default)]
+pub struct HermesShelf {
+    /// This soul's sessions, each with the database it is in.
+    pub mine: Vec<(PathBuf, crate::hermes::Session)>,
+    /// Sessions in machine homes with no folder recorded.
+    pub no_folder: Vec<String>,
+    /// Databases that could not be read, as `path: reason`.
+    pub unread: Vec<String>,
+}
+
+/// This soul's Hermes sessions across every database it can be in. A database
+/// that cannot be read is reported and the others are still read.
+pub fn hermes_sessions_for(repo: &Path) -> HermesShelf {
+    let mut shelf = HermesShelf::default();
+    for (db, own) in hermes_databases_for(repo) {
+        match hermes_sessions_split(&db, own, repo) {
+            Ok((mine, no_folder)) => {
+                shelf.mine.extend(mine.into_iter().map(|s| (db.clone(), s)));
+                shelf.no_folder.extend(no_folder);
+            }
+            Err(e) => shelf.unread.push(format!("{}: {e:#}", db.display())),
+        }
+    }
+    shelf
 }
 
 fn hermes_db_stamp(db: &Path) -> String {
@@ -2909,32 +2955,42 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
     }
 
     // The Hermes shelf: shown only when this soul has Hermes sessions.
-    match hermes_sessions_for(repo) {
-        Ok(mine) if !mine.is_empty() => {
-            let journals = repo.join(HERMES_TRANSCRIPTS_SUBDIR);
-            let home = mine
-                .iter()
-                .filter(|(_, s)| journals.join(format!("{}.jsonl", s.id)).is_file())
-                .count();
-            let line = format!(
-                "hermes: {} session(s) for this soul → {home} mirrored, {} never backed up",
-                mine.len(),
-                mine.len() - home
+    let shelf = hermes_sessions_for(repo);
+    if !shelf.mine.is_empty() {
+        let mine = &shelf.mine;
+        let journals = repo.join(HERMES_TRANSCRIPTS_SUBDIR);
+        let home = mine
+            .iter()
+            .filter(|(_, s)| journals.join(format!("{}.jsonl", s.id)).is_file())
+            .count();
+        let line = format!(
+            "hermes: {} session(s) for this soul → {home} mirrored, {} never backed up",
+            mine.len(),
+            mine.len() - home
+        );
+        if home < mine.len() {
+            push(
+                true,
+                format!("{line} — run `ravel sync {}`", repo.display()),
             );
-            if home < mine.len() {
-                push(
-                    true,
-                    format!("{line} — run `ravel sync {}`", repo.display()),
-                );
-            } else {
-                push(false, line);
-            }
+        } else {
+            push(false, line);
         }
-        Ok(_) => {}
-        Err(e) => push(
+    }
+    for unread in &shelf.unread {
+        push(
             true,
-            format!("hermes: cannot read the session database: {e:#}"),
-        ),
+            format!(
+                "hermes: cannot read a session database, its sessions are not counted — {unread}"
+            ),
+        );
+    }
+    // A fact about the machine, not this soul, so it does not raise the verdict.
+    if !shelf.no_folder.is_empty() {
+        push(false, format!(
+            "hermes (machine-wide, not this soul): {} session(s) have no folder recorded and are backed up nowhere: {}",
+            shelf.no_folder.len(), first_few(&shelf.no_folder),
+        ));
     }
 
     // The Qwen Code shelf. Same pattern: only shown for this soul when chats
@@ -3055,6 +3111,38 @@ mod tests {
         ))
         .unwrap();
         conn
+    }
+
+    /// In a machine home a session that ran in a subfolder of the soul is the
+    /// soul's, one with no folder is nobody's and is named, and a home that is
+    /// only a link to a machine home is read as a machine home.
+    #[test]
+    fn hermes_machine_home_sessions_are_matched_by_folder() {
+        let base = std::env::temp_dir().join(format!("ravel-hermes-match-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let repo = base.join("soul");
+        let sub = repo.join("Soul/Note");
+        fs::create_dir_all(&sub).unwrap();
+        let machine = base.join("machine/state.db");
+        let conn = hermes_db(&machine, &sub.display().to_string());
+        conn.execute_batch(
+            "INSERT INTO sessions (id, source, model, started_at, cwd) VALUES ('blank', 'cli', 'model-a', 1700000005.0, '');
+             INSERT INTO sessions (id, source, model, started_at) VALUES ('null', 'cli', 'model-a', 1700000006.0);
+             INSERT INTO sessions (id, source, model, started_at, cwd) VALUES ('elsewhere', 'cli', 'model-a', 1700000007.0, '/not/this/soul');",
+        )
+        .unwrap();
+
+        let (mine, no_folder) = hermes_sessions_split(&machine, false, &repo).unwrap();
+        assert_eq!(
+            mine.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            ["s1"]
+        );
+        assert_eq!(no_folder, ["blank", "null"]);
+
+        std::os::unix::fs::symlink(base.join("machine"), repo.join(".hermes")).unwrap();
+        let dbs = hermes_databases_for(&repo);
+        assert_eq!(dbs[0], (repo.join(".hermes/state.db"), false));
+        fs::remove_dir_all(&base).ok();
     }
 
     /// A soul's own Hermes home gives all its sessions; a machine home gives
