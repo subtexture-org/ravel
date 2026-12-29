@@ -1074,6 +1074,23 @@ fn write_agy_manifest(repo: &Path, m: &std::collections::HashMap<String, String>
     write_tsv(&repo.join(AGY_MANIFEST), m)
 }
 
+/// The first five of a list for a status line, with a count of the rest: a
+/// machine can hold thousands of these, and a status that prints them all is
+/// no longer a quick check.
+fn first_few(items: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let shown = items
+        .iter()
+        .take(SHOWN)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    match items.len().saturating_sub(SHOWN) {
+        0 => shown,
+        more => format!("{shown}, and {more} more"),
+    }
+}
+
 /// Whether the machine-wide unattributed list differs from the one this
 /// process last printed. The list is the same for every soul, and the daemon
 /// syncs every soul every 30 seconds: printing it each time would fill
@@ -2881,7 +2898,7 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
             if !unattributed.is_empty() {
                 push(false, format!(
                     "agy (machine-wide, not this soul): {} conversation(s) on disk belong to no workspace and are backed up nowhere: {} — find the owner with `sqlite3 \"file:$HOME/.gemini/antigravity-cli/conversation_summaries.db?mode=ro\" \"SELECT conversation_id, workspace_uris FROM conversation_summaries;\"`",
-                    unattributed.len(), unattributed.join(", "),
+                    unattributed.len(), first_few(&unattributed),
                 ));
             }
         }
@@ -2951,7 +2968,7 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
                     format!(
                         "qwen-code (machine-wide, not this soul): {} chat(s) on disk are backed up nowhere: {}",
                         unattributed.len(),
-                        unattributed.join(", "),
+                        first_few(&unattributed),
                     ),
                 );
             }
@@ -3016,6 +3033,13 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_long_list_in_a_status_line_is_cut_to_five_and_counted() {
+        let ids: Vec<String> = (1..=8).map(|n| format!("c{n}")).collect();
+        assert_eq!(first_few(&ids), "c1, c2, c3, c4, c5, and 3 more");
+        assert_eq!(first_few(&ids[..2]), "c1, c2");
+    }
 
     fn hermes_db(path: &Path, cwd: &str) -> rusqlite::Connection {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
