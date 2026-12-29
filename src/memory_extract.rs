@@ -198,6 +198,9 @@ fn to_turns(events: &[crate::Event], source: &str) -> Vec<ProseTurn> {
                 ("qwen-code", "user") => "user",
                 ("qwen-code", "assistant") => "assistant",
                 ("qwen-code", _) => return None,
+                ("hermes", "user") => "user",
+                ("hermes", "assistant") => "assistant",
+                ("hermes", _) => return None,
                 (_, r) => r,
             };
             let mut t = authored(e);
@@ -419,6 +422,30 @@ pub fn conversations(repo: &Path) -> Result<Vec<Conversation>> {
                 id,
                 place,
                 turns: to_turns(&parsed.events, "qwen-code"),
+            });
+        }
+    }
+    let hermes = repo.join(crate::sync::HERMES_TRANSCRIPTS_SUBDIR);
+    if hermes.is_dir() {
+        for e in std::fs::read_dir(&hermes)?.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|x| x.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let id = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let s = std::fs::read_to_string(&p)
+                .with_context(|| format!("read hermes mirror {}", p.display()))?;
+            let parsed = crate::hermes::parse_transcript(&s)
+                .with_context(|| format!("parse hermes mirror {}", p.display()))?;
+            out.push(Conversation {
+                source: "hermes",
+                id,
+                place: parsed.cwd.clone().unwrap_or_default(),
+                turns: to_turns(&parsed.events, "hermes"),
             });
         }
     }
@@ -879,6 +906,64 @@ pub fn conversations_unread(
                     source: "qwen-code",
                     id,
                     place,
+                    turns,
+                },
+                from_start: true,
+                key,
+                upto: len,
+                upto_mark: mark,
+            });
+        }
+    }
+    let hermes = repo.join(crate::sync::HERMES_TRANSCRIPTS_SUBDIR);
+    if hermes.is_dir() {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(&hermes)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|x| x.to_str()) == Some("jsonl"))
+            .collect();
+        files.sort();
+        for p in files {
+            let id = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
+            let key = ("hermes".to_string(), id.clone());
+            let len = len_of(&p);
+            let Some(mark) = crate::sync::mark_before(&p, len) else {
+                continue;
+            };
+            if at
+                .places
+                .get(&key)
+                .is_some_and(|k| k.quiet_at == len && k.mark == mark)
+            {
+                continue;
+            }
+            let s = std::fs::read_to_string(&p)
+                .with_context(|| format!("read hermes mirror {}", p.display()))?;
+            let parsed = crate::hermes::parse_transcript(&s)
+                .with_context(|| format!("parse hermes mirror {}", p.display()))?;
+            let turns = to_turns(&parsed.events, "hermes");
+            let unread = turns.iter().any(|t| is_unread(t, done));
+            at.places.insert(
+                key.clone(),
+                Place {
+                    from: len,
+                    mark,
+                    quiet_at: if unread { 0 } else { len },
+                    subagent: parsed.helper,
+                },
+            );
+            if !unread {
+                continue;
+            }
+            out.push(Unread {
+                conv: Conversation {
+                    source: "hermes",
+                    id,
+                    place: parsed.cwd.clone().unwrap_or_default(),
                     turns,
                 },
                 from_start: true,

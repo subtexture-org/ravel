@@ -89,10 +89,10 @@ pub const KNOWN: &[Source] = &[
     },
     Source {
         name: "hermes",
-        reads: Reads::No,
+        reads: Reads::EveryPass,
         places: &[".hermes/state.db"],
         form: "SQLite: sessions (id, parent_session_id, model, started_at, cwd, git_repo_root) and messages (session_id, role, content, tool_calls, reasoning, timestamp in epoch seconds)",
-        folder: "sessions.cwd, or sessions.git_repo_root",
+        folder: "a soul's own home, <soul>/.hermes/state.db, holds only its sessions; in the machine's homes (~/.hermes and its profiles) a session belongs to the soul whose folder is sessions.cwd",
         checked: true,
     },
     Source {

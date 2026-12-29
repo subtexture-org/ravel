@@ -43,6 +43,8 @@ pub const AGY_TRANSCRIPTS_SUBDIR: &str = ".ravel/_ignore/transcripts/agy";
 /// Holds each mirrored `<session-uuid>.jsonl` alongside its canonical
 /// `<session-uuid>.cwd.json` sidecar.
 pub const QWEN_TRANSCRIPTS_SUBDIR: &str = ".ravel/_ignore/transcripts/qwen-code";
+/// Where this soul's Hermes session journals are kept.
+pub const HERMES_TRANSCRIPTS_SUBDIR: &str = ".ravel/_ignore/transcripts/hermes";
 
 /// Claude desktop / claude.ai exports, one directory per export, kept byte for
 /// byte under the export's own name (`data-YYYY-MM-DD-hh-mm-ss-batch-0000`).
@@ -185,6 +187,8 @@ pub struct SyncStats {
     pub agy: AgyStats,
     /// The Qwen Code half, counted separately for the same reason.
     pub qwen: QwenStats,
+    /// The Hermes half, same reason.
+    pub hermes: HermesStats,
     /// The claude.ai export half, same reason.
     pub claude_ai: ClaudeAiStats,
     /// Mirror files of this soul that hold turns taken in another soul's
@@ -1600,6 +1604,7 @@ pub fn sync_soul_among(
     let mut known_souls = vec![repo.to_path_buf()];
     known_souls.extend(nb.others.iter().cloned());
     stats.qwen = sync_qwen_among(repo, &known_souls)?;
+    stats.hermes = sync_hermes(repo)?;
     stats.claude_ai = sync_claude_ai(repo)?;
     Ok(stats)
 }
@@ -1925,6 +1930,224 @@ fn sync_qwen_one(
     st.sessions += 1;
     st.turns += parsed.events.len();
     Ok(())
+}
+
+// ─────────────────────────── Hermes Agent ───────────────────────────
+//
+// Hermes keeps a home's sessions in one SQLite file. A soul's own home is
+// `<soul>/.hermes`; sessions from before a soul had one are in the machine's
+// homes under `~/.hermes`. Rows change after they are written, so each
+// session is mirrored as a journal that only grows (see `hermes.rs`).
+
+/// Per-session bookkeeping, plus one `db:<path>` line per database holding
+/// its size and time, which lets an unchanged database cost four stats.
+const HERMES_MANIFEST: &str = ".ravel/_ignore/ingest-manifest-hermes.tsv";
+
+/// What one pass did with this soul's Hermes sessions.
+#[derive(Debug, Default, Clone)]
+pub struct HermesStats {
+    /// Sessions whose journal gained lines this pass.
+    pub mirrored: usize,
+    pub unchanged: usize,
+    /// Sessions loaded into the graph this pass.
+    pub sessions: usize,
+    pub turns: usize,
+    pub skipped: usize,
+    /// Sessions another session started as a helper: mirrored, not loaded.
+    pub helpers: usize,
+    /// Sessions or databases this pass could not read, as `id: reason`.
+    pub failed: Vec<String>,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct HermesLoaded {
+    stamp: String,
+    /// Turns already in the graph for this session.
+    loaded: usize,
+}
+
+/// The Hermes databases a soul's sessions can be in, with whether each is the
+/// soul's own home: `<soul>/.hermes/state.db`, then `~/.hermes/state.db` and
+/// every `~/.hermes/profiles/*/state.db`. Only files that exist are returned.
+pub fn hermes_databases_for(repo: &Path) -> Vec<(PathBuf, bool)> {
+    let mut out = vec![(repo.join(".hermes").join("state.db"), true)];
+    if let Some(home) = std::env::var_os("HOME") {
+        let root = PathBuf::from(home).join(".hermes");
+        out.push((root.join("state.db"), false));
+        let mut profiles: Vec<PathBuf> = std::fs::read_dir(root.join("profiles"))
+            .map(|d| d.flatten().map(|e| e.path().join("state.db")).collect())
+            .unwrap_or_default();
+        profiles.sort();
+        out.extend(profiles.into_iter().map(|p| (p, false)));
+    }
+    out.retain(|(p, _)| p.is_file());
+    out
+}
+
+/// The sessions in `db` that are this soul's: every session of its own home,
+/// and in a machine home the sessions that ran in the soul's folder.
+fn hermes_sessions_of(db: &Path, own: bool, repo: &Path) -> Result<Vec<crate::hermes::Session>> {
+    let conn = crate::hermes::open(db)?;
+    let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    Ok(crate::hermes::sessions(&conn)?
+        .into_iter()
+        .filter(|s| {
+            own || s.cwd.as_ref().is_some_and(|c| {
+                let p = PathBuf::from(c);
+                p.canonicalize().unwrap_or(p) == repo_canon
+            })
+        })
+        .collect())
+}
+
+/// This soul's Hermes sessions, each with the database it is in.
+pub fn hermes_sessions_for(repo: &Path) -> Result<Vec<(PathBuf, crate::hermes::Session)>> {
+    let mut out = Vec::new();
+    for (db, own) in hermes_databases_for(repo) {
+        for s in hermes_sessions_of(&db, own, repo)? {
+            out.push((db.clone(), s));
+        }
+    }
+    Ok(out)
+}
+
+fn hermes_db_stamp(db: &Path) -> String {
+    let wal = PathBuf::from(format!("{}-wal", db.display()));
+    let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    format!(
+        "{}:{}:{}:{}",
+        len(db),
+        mtime_nanos(db),
+        len(&wal),
+        mtime_nanos(&wal)
+    )
+}
+
+/// Mirror and ingest this soul's Hermes sessions.
+pub fn sync_hermes(repo: &Path) -> Result<HermesStats> {
+    sync_hermes_in(&hermes_databases_for(repo), repo)
+}
+
+/// [`sync_hermes`] against named databases.
+pub fn sync_hermes_in(dbs: &[(PathBuf, bool)], repo: &Path) -> Result<HermesStats> {
+    let mut st = HermesStats::default();
+    if dbs.is_empty() {
+        return Ok(st);
+    }
+    let mut manifest = read_tsv(&repo.join(HERMES_MANIFEST));
+    let mut opened: Option<(crate::names::Names, oxigraph::store::Store)> = None;
+    let mirror = repo.join(HERMES_TRANSCRIPTS_SUBDIR);
+    let mut changed = false;
+
+    for (db, own) in dbs {
+        let db_key = format!("db:{}", db.display());
+        let db_stamp = hermes_db_stamp(db);
+        if manifest.get(&db_key) == Some(&db_stamp) {
+            continue;
+        }
+        let mine = match hermes_sessions_of(db, *own, repo) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "[raveld] hermes {}: SKIPPED this pass — {e:#}",
+                    db.display()
+                );
+                st.failed.push(format!("{}: {e:#}", db.display()));
+                continue;
+            }
+        };
+        let mut all_read = true;
+        for s in &mine {
+            let was = manifest
+                .get(&s.id)
+                .and_then(|v| serde_json::from_str::<HermesLoaded>(v).ok())
+                .filter(|_| mirror.join(format!("{}.jsonl", s.id)).is_file());
+            if was.as_ref().is_some_and(|w| w.stamp == s.stamp) {
+                st.unchanged += 1;
+                st.skipped += 1;
+                continue;
+            }
+            if opened.is_none() {
+                std::fs::create_dir_all(&mirror)
+                    .with_context(|| format!("create hermes mirror dir {}", mirror.display()))?;
+                let names = crate::names::Names::for_soul(repo)?;
+                let store = crate::readdress::open_current(repo, &names)?;
+                graph::keep_recent(&store, &names, &[])?;
+                opened = Some((names, store));
+            }
+            let (names, store) = opened.as_ref().expect("opened above");
+            match sync_hermes_one(db, s, was, &mirror, store, names, &mut st) {
+                Ok(loaded) => {
+                    manifest.insert(s.id.clone(), serde_json::to_string(&loaded)?);
+                    changed = true;
+                }
+                Err(e) => {
+                    eprintln!("[raveld] hermes {}: SKIPPED this pass — {e:#}", s.id);
+                    st.failed.push(format!("{}: {e:#}", s.id));
+                    all_read = false;
+                }
+            }
+        }
+        if all_read {
+            manifest.insert(db_key, db_stamp);
+            changed = true;
+        }
+    }
+    if changed {
+        write_tsv(&repo.join(HERMES_MANIFEST), &manifest)?;
+    }
+    Ok(st)
+}
+
+fn sync_hermes_one(
+    db: &Path,
+    s: &crate::hermes::Session,
+    was: Option<HermesLoaded>,
+    mirror: &Path,
+    store: &oxigraph::store::Store,
+    names: &crate::names::Names,
+    st: &mut HermesStats,
+) -> Result<HermesLoaded> {
+    let journal = mirror.join(format!("{}.jsonl", s.id));
+    let conn = crate::hermes::open(db)?;
+    let done = crate::hermes::append_journal(&journal, &crate::hermes::export(&conn, &s.id)?)?;
+    if done.lines > 0 {
+        st.mirrored += 1;
+    } else {
+        st.unchanged += 1;
+    }
+    let text =
+        std::fs::read_to_string(&journal).with_context(|| format!("read {}", journal.display()))?;
+    let parsed = crate::hermes::parse_transcript(&text)?;
+    let already = was.map_or(0, |w| w.loaded);
+    let loaded = HermesLoaded {
+        stamp: s.stamp.clone(),
+        loaded: parsed.events.len(),
+    };
+    if parsed.helper {
+        st.helpers += 1;
+        return Ok(loaded);
+    }
+    if parsed.events.is_empty() {
+        return Ok(loaded);
+    }
+    let transcript_id = format!("hermes-{}", s.id);
+    let grew_only = already > 0 && !done.rewrote && parsed.events.len() >= already;
+    if grew_only {
+        let new = &parsed.events[already..];
+        if new.is_empty() {
+            return Ok(loaded);
+        }
+        let anns = reader::emojikey_read(new);
+        graph::append_transcript(store, new, &anns, &transcript_id, names)?;
+        st.turns += new.len();
+    } else {
+        let anns = reader::emojikey_read(&parsed.events);
+        graph::ingest_transcript(store, &parsed.events, &anns, &transcript_id, names)?;
+        st.turns += parsed.events.len();
+    }
+    st.sessions += 1;
+    Ok(loaded)
 }
 
 // ─────────────────────────── Claude desktop / claude.ai ───────────────────────────
@@ -2668,6 +2891,35 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
         ),
     }
 
+    // The Hermes shelf: shown only when this soul has Hermes sessions.
+    match hermes_sessions_for(repo) {
+        Ok(mine) if !mine.is_empty() => {
+            let journals = repo.join(HERMES_TRANSCRIPTS_SUBDIR);
+            let home = mine
+                .iter()
+                .filter(|(_, s)| journals.join(format!("{}.jsonl", s.id)).is_file())
+                .count();
+            let line = format!(
+                "hermes: {} session(s) for this soul → {home} mirrored, {} never backed up",
+                mine.len(),
+                mine.len() - home
+            );
+            if home < mine.len() {
+                push(
+                    true,
+                    format!("{line} — run `ravel sync {}`", repo.display()),
+                );
+            } else {
+                push(false, line);
+            }
+        }
+        Ok(_) => {}
+        Err(e) => push(
+            true,
+            format!("hermes: cannot read the session database: {e:#}"),
+        ),
+    }
+
     // The Qwen Code shelf. Same pattern: only shown for this soul when chats
     // exist for it, while chats missing a `.cwd.json` sidecar are always
     // reported machine-wide (never silently skipped or guessed).
@@ -2764,6 +3016,83 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
 mod tests {
     use super::*;
     use std::fs;
+
+    fn hermes_db(path: &Path, cwd: &str) -> rusqlite::Connection {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = rusqlite::Connection::open(path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, model TEXT, model_config TEXT,
+                 started_at REAL NOT NULL, ended_at REAL, title TEXT, cwd TEXT);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL,
+                 content TEXT, tool_call_id TEXT, tool_calls TEXT, timestamp REAL NOT NULL);
+             INSERT INTO sessions (id, source, model, started_at, cwd) VALUES ('s1', 'cli', 'model-a', 1700000000.0, '{cwd}');
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s1', 'user', 'hello there', 1700000001.0);
+             INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s1', 'assistant', 'hello back', 1700000002.0);"
+        ))
+        .unwrap();
+        conn
+    }
+
+    /// A soul's own Hermes home gives all its sessions; a machine home gives
+    /// only those that ran in the soul's folder. An unchanged database is not
+    /// opened again, a new row adds its turn, and nothing is loaded twice.
+    #[test]
+    fn hermes_sessions_are_mirrored_once_and_grow_by_their_new_turns() {
+        let base = std::env::temp_dir().join(format!("ravel-hermes-sync-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let repo = base.join("soul");
+        fs::create_dir_all(&repo).unwrap();
+        let own = repo.join(".hermes/state.db");
+        let conn = hermes_db(&own, "/some/code/repo");
+        let machine = base.join("machine/state.db");
+        let other = hermes_db(&machine, "/not/this/soul");
+        other
+            .execute(
+                "INSERT INTO sessions (id, source, model, started_at, cwd) VALUES ('s2', 'cli', 'model-a', 1700000005.0, ?1)",
+                [repo.display().to_string()],
+            )
+            .unwrap();
+        other
+            .execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s2', 'user', 'earlier', 1700000006.0)", [])
+            .unwrap();
+        let dbs = vec![(own.clone(), true), (machine.clone(), false)];
+
+        let st = sync_hermes_in(&dbs, &repo).unwrap();
+        assert!(st.failed.is_empty(), "{:?}", st.failed);
+        assert_eq!((st.mirrored, st.sessions, st.turns), (2, 2, 3));
+        let journals = repo.join(HERMES_TRANSCRIPTS_SUBDIR);
+        assert!(
+            journals.join("s1.jsonl").is_file(),
+            "its own home's session, whatever folder it ran in"
+        );
+        assert!(
+            journals.join("s2.jsonl").is_file(),
+            "the machine home's session that ran in this soul"
+        );
+        assert_eq!(
+            fs::read_dir(&journals).unwrap().count(),
+            2,
+            "the other folder's session is not this soul's"
+        );
+
+        let st = sync_hermes_in(&dbs, &repo).unwrap();
+        assert_eq!(
+            (st.mirrored, st.sessions, st.turns, st.unchanged),
+            (0, 0, 0, 0),
+            "unchanged databases are not opened"
+        );
+
+        conn.execute("INSERT INTO messages (session_id, role, content, timestamp) VALUES ('s1', 'user', 'one more', 1700000009.0)", [])
+            .unwrap();
+        let st = sync_hermes_in(&dbs, &repo).unwrap();
+        assert!(st.failed.is_empty(), "{:?}", st.failed);
+        assert_eq!(
+            (st.mirrored, st.sessions, st.turns),
+            (1, 1, 1),
+            "only the new turn is loaded"
+        );
+        fs::remove_dir_all(&base).ok();
+    }
 
     /// New files copy; same-size files skip; grown files re-copy.
     #[test]

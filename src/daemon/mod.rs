@@ -65,6 +65,20 @@ pub struct SyncSummary {
     pub qwen_unattributed: Vec<String>,
     #[serde(default)]
     pub qwen_failed: Vec<String>,
+    #[serde(default)]
+    pub hermes_mirrored: usize,
+    #[serde(default)]
+    pub hermes_unchanged: usize,
+    #[serde(default)]
+    pub hermes_sessions: usize,
+    #[serde(default)]
+    pub hermes_skipped: usize,
+    #[serde(default)]
+    pub hermes_turns: usize,
+    #[serde(default)]
+    pub hermes_helpers: usize,
+    #[serde(default)]
+    pub hermes_failed: Vec<String>,
     pub claude_ai_exports: usize,
     pub claude_ai_conversations: usize,
     pub claude_ai_turns: usize,
@@ -98,6 +112,13 @@ impl From<&SyncStats> for SyncSummary {
             qwen_turns: s.qwen.turns,
             qwen_unattributed: s.qwen.unattributed.clone(),
             qwen_failed: s.qwen.failed.clone(),
+            hermes_mirrored: s.hermes.mirrored,
+            hermes_unchanged: s.hermes.unchanged,
+            hermes_sessions: s.hermes.sessions,
+            hermes_skipped: s.hermes.skipped,
+            hermes_turns: s.hermes.turns,
+            hermes_helpers: s.hermes.helpers,
+            hermes_failed: s.hermes.failed.clone(),
             claude_ai_exports: s.claude_ai.exports,
             claude_ai_conversations: s.claude_ai.conversations,
             claude_ai_turns: s.claude_ai.turns,
@@ -195,6 +216,7 @@ fn unread_files(stats: &crate::sync::SyncStats) -> Option<String> {
         .iter()
         .chain(&stats.agy.failed)
         .chain(&stats.qwen.failed)
+        .chain(&stats.hermes.failed)
         .chain(&stats.claude_ai.failed)
         .collect();
     let first = all.first()?;

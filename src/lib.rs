@@ -20,6 +20,7 @@ pub mod daemon;
 pub mod graph;
 pub mod harness;
 pub mod herdr;
+pub mod hermes;
 pub mod memory;
 pub mod memory_extract;
 pub mod memory_log;

@@ -567,8 +567,8 @@ fn souls(client: &Client) -> Result<()> {
                 Some(e) => format!("ERROR: {e}"),
                 None if last.is_null() => String::new(),
                 None => format!(
-                    "mirrored {} (unchanged {}), ingested {} session(s) ({} skipped), {} turns; agy {} conversation(s); qwen-code {} session(s)",
-                    last["mirrored"], last["unchanged"], last["sessions"], last["skipped"], last["turns"], last["agy_sessions"], last["qwen_sessions"].as_u64().unwrap_or(0)
+                    "mirrored {} (unchanged {}), ingested {} session(s) ({} skipped), {} turns; agy {} conversation(s); qwen-code {} session(s); hermes {} session(s)",
+                    last["mirrored"], last["unchanged"], last["sessions"], last["skipped"], last["turns"], last["agy_sessions"], last["qwen_sessions"].as_u64().unwrap_or(0), last["hermes_sessions"].as_u64().unwrap_or(0)
                 ),
             }
         );
@@ -927,6 +927,21 @@ fn sync(client: &Client, id: &str, sessions_dir: Option<&str>) -> Result<()> {
             s["qwen_mirrored"], s["qwen_unchanged"], s["qwen_sessions"], s["qwen_skipped"], s["qwen_turns"]
         );
     }
+    let hermes_any = [
+        "hermes_mirrored",
+        "hermes_unchanged",
+        "hermes_sessions",
+        "hermes_skipped",
+    ]
+    .iter()
+    .map(|k| s[k].as_u64().unwrap_or(0))
+    .sum::<u64>();
+    if hermes_any > 0 {
+        println!(
+            "[ravel sync] {id} hermes:      mirrored {} (unchanged {}) → ingested {} session(s) ({} skipped unchanged), {} turns, {} helper session(s)",
+            s["hermes_mirrored"], s["hermes_unchanged"], s["hermes_sessions"], s["hermes_skipped"], s["hermes_turns"], s["hermes_helpers"]
+        );
+    }
     for k in [
         "failed",
         "agy_lossy",
@@ -934,6 +949,7 @@ fn sync(client: &Client, id: &str, sessions_dir: Option<&str>) -> Result<()> {
         "agy_failed",
         "qwen_unattributed",
         "qwen_failed",
+        "hermes_failed",
     ] {
         if let Some(list) = s[k].as_array() {
             if !list.is_empty() {

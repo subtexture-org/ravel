@@ -2,7 +2,7 @@
 
 ravel keeps every conversation an agent has and turns it into a graph you can
 query. It watches the transcript files that Claude Code, Gemini/Antigravity
-and Qwen Code write, imports Claude desktop (claude.ai) data exports, copies each into the
+and Qwen Code write and the session database Hermes keeps, imports Claude desktop (claude.ai) data exports, copies each into the
 agent's own repository, and projects the copy into an RDF 1.2 graph beside it.
 The bytes are canonical; the graph is a projection of them and can always be
 rebuilt.
@@ -69,7 +69,7 @@ ravel
 # raveld is RUNNING — pid 4242, up 0h 00m 10s, version 0.21.6, 2 passes, on http://127.0.0.1:7402
 #   memory: written by claude-code (claude-haiku-5-5) on the subscription, every 10 min
 #   my-squad/ada  /home/me/souls/ada
-#       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s); qwen-code 0 session(s)
+#       last pass 2026-01-15T09:30:05-08:00  mirrored 1 (unchanged 40), ingested 1 session(s) (40 skipped), 3 turns; agy 0 conversation(s); qwen-code 0 session(s); hermes 0 session(s)
 #       addresses start https://subtexture.org/my-squad/ada/ravel/
 #       memory 2026-01-15 09:20: 2 notes and 3 merges from 12 turns
 
@@ -402,10 +402,12 @@ failure:
 ├── transcripts/claude-code/*.jsonl       byte-for-byte copies of Claude Code sessions
 ├── transcripts/agy/<conversation>.jsonl  copies of Gemini/Antigravity conversations
 ├── transcripts/qwen-code/<session>.jsonl copies of Qwen Code sessions + .cwd.json sidecars
+├── transcripts/hermes/<session>.jsonl    a growing journal of each Hermes session's rows
 ├── transcripts/claude-ai/<export>/       claude.ai exports, as downloaded
 ├── ingest-manifest.tsv                   what has been ingested, by size (claude-code)
 ├── ingest-manifest-agy.tsv               what has been ingested, by content hash (agy)
 ├── ingest-manifest-qwen-code.tsv         what has been ingested, by byte length + mark (qwen-code)
+├── ingest-manifest-hermes.tsv            what has been ingested, by session and database (hermes)
 ├── ingest-manifest-claude-ai.tsv         each conversation's ingested version (claude.ai)
 ├── optmem/                               the memory: append-only, canonical
 │   ├── memories.jsonl                    OptMem's log: one note per line, in order noted
@@ -462,7 +464,7 @@ the soul is still synced.
 Four dialects: Claude Code (`~/.claude/projects/<slug>/*.jsonl`, one file per
 session; `<slug>` is the soul repository's absolute path with every `/`
 written as `-`, which is how Claude Code names the folder), Gemini/Antigravity (`~/.gemini/antigravity-cli/`, one directory per
-conversation, attributed to a soul through `history.jsonl`), Qwen Code (`~/.qwen/projects/<slug>/chats/<uuid>.jsonl`, attributed strictly by its `<uuid>.cwd.json` sidecar; chats without a sidecar are reported in `ravel status` and never guessed), and claude.ai
+conversation, attributed to a soul through `history.jsonl`), Qwen Code (`~/.qwen/projects/<slug>/chats/<uuid>.jsonl`, attributed strictly by its `<uuid>.cwd.json` sidecar; chats without a sidecar are reported in `ravel status` and never guessed), Hermes (the SQLite file `state.db` of a Hermes home: every session in a soul's own home at `<soul>/.hermes/`, and in the machine's homes under `~/.hermes` the sessions that ran in the soul's folder; Hermes changes and deletes rows, so the copy is a journal that keeps every version ravel has seen, and sessions that another session started as a helper are kept but not loaded), and claude.ai
 exports (imported, never watched). The turn spine is the same across all four;
 a claude.ai `human` turn is projected as `user`, the value Claude Code uses.
 

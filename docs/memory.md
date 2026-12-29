@@ -94,7 +94,7 @@ With it, raveld looks at every soul every ten minutes. For each soul whose
 transcripts gained turns, it:
 
 1. Reads the turns the memory has not read yet, from Claude Code, Antigravity,
-   Qwen Code and the Claude desktop app, as one timeline in time order.
+   Qwen Code, Hermes and the Claude desktop app, as one timeline in time order.
 2. Leaves anything younger than 30 minutes for later, so a conversation still
    going on is not noted halfway through.
 3. Waits until the rest fills a stretch, about 24,000 characters of
