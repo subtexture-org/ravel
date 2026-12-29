@@ -2194,8 +2194,7 @@ fn sync_hermes_one(
     } else {
         st.unchanged += 1;
     }
-    let text =
-        std::fs::read_to_string(&journal).with_context(|| format!("read {}", journal.display()))?;
+    let (text, _) = crate::hermes::read_journal(&journal)?;
     let parsed = crate::hermes::parse_transcript(&text)?;
     let already = was.map_or(0, |w| w.loaded);
     let loaded = HermesLoaded {

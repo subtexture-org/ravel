@@ -437,8 +437,7 @@ pub fn conversations(repo: &Path) -> Result<Vec<Conversation>> {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let s = std::fs::read_to_string(&p)
-                .with_context(|| format!("read hermes mirror {}", p.display()))?;
+            let (s, _) = crate::hermes::read_journal(&p)?;
             let parsed = crate::hermes::parse_transcript(&s)
                 .with_context(|| format!("parse hermes mirror {}", p.display()))?;
             out.push(Conversation {
@@ -941,8 +940,7 @@ pub fn conversations_unread(
             {
                 continue;
             }
-            let s = std::fs::read_to_string(&p)
-                .with_context(|| format!("read hermes mirror {}", p.display()))?;
+            let (s, _) = crate::hermes::read_journal(&p)?;
             let parsed = crate::hermes::parse_transcript(&s)
                 .with_context(|| format!("parse hermes mirror {}", p.display()))?;
             let turns = to_turns(&parsed.events, "hermes");

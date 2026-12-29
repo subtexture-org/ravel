@@ -306,15 +306,38 @@ pub struct Appended {
 /// The part of a journal's text that is whole lines. A write cut short leaves
 /// an unfinished last line, which is not a line and is left out.
 fn whole_lines(text: &str) -> &str {
-    if text.is_empty() || text.ends_with('\n') {
-        return text;
+    &text[..whole_len(text.as_bytes())]
+}
+
+/// How many of a journal's bytes are whole lines.
+fn whole_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return bytes.len();
     }
-    let start = text.rfind('\n').map_or(0, |i| i + 1);
-    if serde_json::from_str::<Value>(&text[start..]).is_ok() {
-        text
+    let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    if serde_json::from_slice::<Value>(&bytes[start..]).is_ok() {
+        bytes.len()
     } else {
-        &text[..start]
+        start
     }
+}
+
+/// A journal's whole lines, and how many bytes the file holds. A missing file
+/// is an empty journal. The file is read as bytes because a write cut short
+/// can end inside a character, which would make the whole file unreadable as
+/// text.
+pub fn read_journal(journal: &Path) -> Result<(String, usize)> {
+    let bytes = match std::fs::read(journal) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e).with_context(|| format!("read {}", journal.display())),
+    };
+    let on_disk = bytes.len();
+    let mut kept = bytes;
+    kept.truncate(whole_len(&kept));
+    let text = String::from_utf8(kept)
+        .with_context(|| format!("{} is not UTF-8 text", journal.display()))?;
+    Ok((text, on_disk))
 }
 
 /// Append to `journal` every line whose row is new or differs from the last
@@ -323,12 +346,7 @@ fn whole_lines(text: &str) -> &str {
 /// first. What is appended is on disk before this returns, since the journal
 /// is the only copy of a row once Hermes deletes it.
 pub fn append_journal(journal: &Path, lines: &[(String, String)]) -> Result<Appended> {
-    let on_disk = match std::fs::read_to_string(journal) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e).with_context(|| format!("read {}", journal.display())),
-    };
-    let existing = whole_lines(&on_disk);
+    let (existing, on_disk) = read_journal(journal)?;
     let mut last: BTreeMap<String, &str> = BTreeMap::new();
     for l in existing.lines() {
         if let Some(k) = line_key(l) {
@@ -354,7 +372,7 @@ pub fn append_journal(journal: &Path, lines: &[(String, String)]) -> Result<Appe
             .append(true)
             .open(journal)
             .with_context(|| format!("open {} to append", journal.display()))?;
-        if existing.len() < on_disk.len() {
+        if existing.len() < on_disk {
             f.set_len(existing.len() as u64)
                 .with_context(|| format!("drop the unfinished end of {}", journal.display()))?;
         }
@@ -638,6 +656,28 @@ mod tests {
         );
         let mended = std::fs::read_to_string(&journal).unwrap();
         assert_eq!(mended.lines().count(), 4);
+        assert_eq!(parse_transcript(&mended).unwrap().events.len(), 3);
+    }
+
+    /// A write can be cut short inside a character. The file is then not
+    /// valid text as a whole, and it still reads and mends.
+    #[test]
+    fn a_write_cut_short_inside_a_character_is_dropped_too() {
+        let dir = temp("torn-char");
+        let conn = db(&dir);
+        let journal = dir.join("s1.jsonl");
+        let rows = export(&conn, "s1").unwrap();
+        append_journal(&journal, &rows[..2]).unwrap();
+        let mut bytes = std::fs::read(&journal).unwrap();
+        bytes.extend_from_slice(b"{\"type\":\"message\",\"id\":2,\"content\":\"\xf0\x9f");
+        std::fs::write(&journal, &bytes).unwrap();
+        assert!(std::fs::read_to_string(&journal).is_err());
+
+        let (text, on_disk) = read_journal(&journal).unwrap();
+        assert_eq!(on_disk, bytes.len());
+        assert_eq!(parse_transcript(&text).unwrap().events.len(), 1);
+        append_journal(&journal, &rows).unwrap();
+        let mended = std::fs::read_to_string(&journal).unwrap();
         assert_eq!(parse_transcript(&mended).unwrap().events.len(), 3);
     }
 
