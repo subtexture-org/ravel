@@ -72,6 +72,19 @@ pub struct Session {
     pub stamp: String,
 }
 
+/// Read a Hermes `state.db` as it stood at one moment: everything `read` asks
+/// for comes from the same snapshot, however many statements it runs. `read`
+/// should only collect rows; a reader that stays open stops Hermes from
+/// trimming its write-ahead log.
+pub fn snapshot<T>(db: &Path, read: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    let conn = open(db)?;
+    conn.execute_batch("BEGIN")
+        .with_context(|| format!("begin a read of {}", db.display()))?;
+    let out = read(&conn);
+    conn.execute_batch("COMMIT").ok();
+    out
+}
+
 /// Open a Hermes `state.db` for reading only.
 pub fn open(db: &Path) -> Result<Connection> {
     let conn = Connection::open_with_flags(
@@ -114,10 +127,17 @@ fn present(
         .collect())
 }
 
-/// Every session in the database, with a stamp that changes when its rows may have.
+/// Every session in the database, with a stamp that changes when its rows may
+/// have: the number of messages, the newest id, and the total length of every
+/// column the journal keeps. An edit that leaves every length the same is not
+/// seen until the session changes in another way.
 pub fn sessions(conn: &Connection) -> Result<Vec<Session>> {
     let cols = present(conn, "sessions", SESSION_COLUMNS, &["id", "started_at"])?;
-    present(conn, "messages", MESSAGE_COLUMNS, MESSAGE_REQUIRED)?;
+    let lengths = present(conn, "messages", MESSAGE_COLUMNS, MESSAGE_REQUIRED)?
+        .iter()
+        .map(|c| format!("COALESCE(LENGTH(m.\"{c}\"), 0)"))
+        .collect::<Vec<_>>()
+        .join(" + ");
     let has = |c: &str| cols.iter().any(|x| x == c);
     let pick = |c: &str| {
         if has(c) {
@@ -128,8 +148,7 @@ pub fn sessions(conn: &Connection) -> Result<Vec<Session>> {
     };
     let sql = format!(
         "SELECT s.id, {cwd}, {ended}, {title}, {model}, \
-                COUNT(m.id), COALESCE(MAX(m.id), 0), \
-                COALESCE(SUM(LENGTH(m.content)), 0), COALESCE(SUM(LENGTH(m.tool_calls)), 0) \
+                COUNT(m.id), COALESCE(MAX(m.id), 0), COALESCE(SUM({lengths}), 0) \
          FROM sessions s LEFT JOIN messages m ON m.session_id = s.id \
          GROUP BY s.id ORDER BY s.started_at, s.id",
         cwd = pick("cwd"),
@@ -146,13 +165,12 @@ pub fn sessions(conn: &Connection) -> Result<Vec<Session>> {
         let model: Option<String> = r.get(4)?;
         let n: i64 = r.get(5)?;
         let max: i64 = r.get(6)?;
-        let text: i64 = r.get(7)?;
-        let calls: i64 = r.get(8)?;
+        let lengths: i64 = r.get(7)?;
         Ok(Session {
             id,
             cwd: cwd.filter(|c| !c.trim().is_empty()),
             stamp: format!(
-                "{n}:{max}:{text}:{calls}:{}:{}:{}",
+                "{n}:{max}:{lengths}:{}:{}:{}",
                 ended.map(|e| e.to_string()).unwrap_or_default(),
                 title.unwrap_or_default().len(),
                 model.unwrap_or_default()
@@ -167,11 +185,15 @@ fn sql_value(v: rusqlite::types::ValueRef<'_>) -> Value {
     match v {
         ValueRef::Null => Value::Null,
         ValueRef::Integer(i) => Value::from(i),
+        // JSON has no number for these, so they are kept as their names.
         ValueRef::Real(f) => serde_json::Number::from_f64(f)
             .map(Value::Number)
-            .unwrap_or(Value::Null),
+            .unwrap_or_else(|| Value::String(f.to_string())),
         ValueRef::Text(t) => Value::String(String::from_utf8_lossy(t).into_owned()),
-        ValueRef::Blob(b) => Value::String(format!("<{} bytes>", b.len())),
+        ValueRef::Blob(b) => {
+            use base64::Engine;
+            serde_json::json!({ "base64": base64::engine::general_purpose::STANDARD.encode(b) })
+        }
     }
 }
 
@@ -251,7 +273,12 @@ pub fn export(conn: &Connection, session_id: &str) -> Result<Vec<(String, String
     let rows = st.query_map([session_id], |r| row_object("message", &mcols, r))?;
     for row in rows {
         let o = row?;
-        let id = o.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let Some(id) = o.get("id").and_then(Value::as_i64) else {
+            bail!(
+                "hermes: a message id in session {session_id} is not a whole number ({}); this Hermes version is not one ravel reads",
+                o.get("id").unwrap_or(&Value::Null)
+            );
+        };
         out.push((format!("m{id}"), serde_json::to_string(&Value::Object(o))?));
     }
     Ok(out)
@@ -276,14 +303,32 @@ pub struct Appended {
     pub rewrote: bool,
 }
 
+/// The part of a journal's text that is whole lines. A write cut short leaves
+/// an unfinished last line, which is not a line and is left out.
+fn whole_lines(text: &str) -> &str {
+    if text.is_empty() || text.ends_with('\n') {
+        return text;
+    }
+    let start = text.rfind('\n').map_or(0, |i| i + 1);
+    if serde_json::from_str::<Value>(&text[start..]).is_ok() {
+        text
+    } else {
+        &text[..start]
+    }
+}
+
 /// Append to `journal` every line whose row is new or differs from the last
-/// version the journal holds. Lines already there are never changed or removed.
+/// version the journal holds. Lines already there are never changed or
+/// removed; the unfinished end of a write that was cut short is removed
+/// first. What is appended is on disk before this returns, since the journal
+/// is the only copy of a row once Hermes deletes it.
 pub fn append_journal(journal: &Path, lines: &[(String, String)]) -> Result<Appended> {
-    let existing = match std::fs::read_to_string(journal) {
+    let on_disk = match std::fs::read_to_string(journal) {
         Ok(s) => s,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e).with_context(|| format!("read {}", journal.display())),
     };
+    let existing = whole_lines(&on_disk);
     let mut last: BTreeMap<String, &str> = BTreeMap::new();
     for l in existing.lines() {
         if let Some(k) = line_key(l) {
@@ -309,11 +354,17 @@ pub fn append_journal(journal: &Path, lines: &[(String, String)]) -> Result<Appe
             .append(true)
             .open(journal)
             .with_context(|| format!("open {} to append", journal.display()))?;
+        if existing.len() < on_disk.len() {
+            f.set_len(existing.len() as u64)
+                .with_context(|| format!("drop the unfinished end of {}", journal.display()))?;
+        }
         if !existing.is_empty() && !existing.ends_with('\n') {
             f.write_all(b"\n")?;
         }
         f.write_all(add.as_bytes())
             .with_context(|| format!("append to {}", journal.display()))?;
+        f.sync_data()
+            .with_context(|| format!("flush {}", journal.display()))?;
     }
     Ok(done)
 }
@@ -406,11 +457,12 @@ fn tool_failed(body: &str) -> bool {
 }
 
 /// Read one Hermes journal into generic Events: the newest version of each
-/// message, in id order. Fails loud on a role it does not know.
+/// message, in id order. Fails loud on a role it does not know. The unfinished
+/// end of a write that was cut short is not read.
 pub fn parse_transcript(jsonl: &str) -> Result<Parsed> {
     let mut session: Option<Value> = None;
     let mut messages: BTreeMap<i64, Value> = BTreeMap::new();
-    for (n, raw) in jsonl.lines().enumerate() {
+    for (n, raw) in whole_lines(jsonl).lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() {
             continue;
@@ -555,6 +607,77 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    /// A write cut short leaves half a line. The next append removes it and
+    /// the journal reads again; until then reading skips it.
+    #[test]
+    fn the_unfinished_end_of_a_cut_short_write_is_dropped() {
+        let dir = temp("torn");
+        let conn = db(&dir);
+        let journal = dir.join("s1.jsonl");
+        let rows = export(&conn, "s1").unwrap();
+        append_journal(&journal, &rows[..2]).unwrap();
+        let whole = std::fs::read_to_string(&journal).unwrap();
+        std::fs::write(
+            &journal,
+            format!("{whole}{{\"type\":\"message\",\"id\":2,\"ro"),
+        )
+        .unwrap();
+
+        let torn = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(parse_transcript(&torn).unwrap().events.len(), 1);
+
+        let done = append_journal(&journal, &rows).unwrap();
+        assert_eq!(
+            done,
+            Appended {
+                lines: 2,
+                rewrote: false
+            }
+        );
+        let mended = std::fs::read_to_string(&journal).unwrap();
+        assert_eq!(mended.lines().count(), 4);
+        assert_eq!(parse_transcript(&mended).unwrap().events.len(), 3);
+    }
+
+    /// A line that is whole but has no line ending is kept, not dropped.
+    #[test]
+    fn a_whole_last_line_without_a_line_ending_is_kept() {
+        assert_eq!(whole_lines("{\"a\":1}\n{\"b\":2}"), "{\"a\":1}\n{\"b\":2}");
+        assert_eq!(whole_lines("{\"a\":1}\n{\"b\":"), "{\"a\":1}\n");
+        assert_eq!(whole_lines("{\"b\":"), "");
+    }
+
+    #[test]
+    fn a_message_id_that_is_not_a_whole_number_is_refused_by_name() {
+        let dir = temp("textid");
+        let conn = Connection::open(dir.join("state.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (id TEXT PRIMARY KEY, started_at REAL NOT NULL);
+             CREATE TABLE messages (id TEXT PRIMARY KEY, session_id TEXT, role TEXT, content TEXT, timestamp REAL);
+             INSERT INTO sessions VALUES ('s1', 1700000000.0);
+             INSERT INTO messages VALUES ('abc', 's1', 'user', 'hello', 1700000001.0);",
+        )
+        .unwrap();
+        let err = export(&conn, "s1").unwrap_err().to_string();
+        assert!(err.contains("not a whole number"), "{err}");
+    }
+
+    #[test]
+    fn bytes_are_kept_whole_and_a_changed_kept_column_changes_the_stamp() {
+        let dir = temp("blob");
+        let conn = db(&dir);
+        let before = sessions(&conn).unwrap()[0].stamp.clone();
+        conn.execute("UPDATE messages SET reasoning = x'00ff10' WHERE id = 1", [])
+            .unwrap();
+        assert_ne!(sessions(&conn).unwrap()[0].stamp, before);
+        let rows = export(&conn, "s1").unwrap();
+        assert!(
+            rows[1].1.contains("\"reasoning\":{\"base64\":\"AP8Q\"}"),
+            "{}",
+            rows[1].1
+        );
     }
 
     #[test]

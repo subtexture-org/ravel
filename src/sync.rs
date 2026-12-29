@@ -2015,23 +2015,18 @@ pub fn hermes_databases_for(repo: &Path) -> Vec<(PathBuf, bool)> {
 /// The sessions in `db` that are this soul's: every session of its own home,
 /// and in a machine home the sessions that ran in the soul's folder or
 /// anywhere under it.
-fn hermes_sessions_of(db: &Path, own: bool, repo: &Path) -> Result<Vec<crate::hermes::Session>> {
-    Ok(hermes_sessions_split(db, own, repo)?.0)
-}
-
-/// The sessions of `db` that are this soul's, and the ids of those Hermes
-/// recorded no folder for. A session with no folder in a machine home can be
-/// given to no soul.
+///
+/// With them, the ids of the sessions Hermes recorded no folder for. A session
+/// with no folder in a machine home can be given to no soul.
 fn hermes_sessions_split(
-    db: &Path,
+    conn: &rusqlite::Connection,
     own: bool,
     repo: &Path,
 ) -> Result<(Vec<crate::hermes::Session>, Vec<String>)> {
-    let conn = crate::hermes::open(db)?;
     let repo_canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut mine = Vec::new();
     let mut no_folder = Vec::new();
-    for s in crate::hermes::sessions(&conn)? {
+    for s in crate::hermes::sessions(conn)? {
         let cwd = s.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty());
         if own {
             mine.push(s);
@@ -2063,7 +2058,7 @@ pub struct HermesShelf {
 pub fn hermes_sessions_for(repo: &Path) -> HermesShelf {
     let mut shelf = HermesShelf::default();
     for (db, own) in hermes_databases_for(repo) {
-        match hermes_sessions_split(&db, own, repo) {
+        match crate::hermes::snapshot(&db, |conn| hermes_sessions_split(conn, own, repo)) {
             Ok((mine, no_folder)) => {
                 shelf.mine.extend(mine.into_iter().map(|s| (db.clone(), s)));
                 shelf.no_folder.extend(no_folder);
@@ -2077,13 +2072,10 @@ pub fn hermes_sessions_for(repo: &Path) -> HermesShelf {
 fn hermes_db_stamp(db: &Path) -> String {
     let wal = PathBuf::from(format!("{}-wal", db.display()));
     let len = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
-    format!(
-        "{}:{}:{}:{}",
-        len(db),
-        mtime_nanos(db),
-        len(&wal),
-        mtime_nanos(&wal)
-    )
+    // An empty write-ahead log holds nothing, and reading the database can
+    // create one or remove it, so it counts the same as none.
+    let wal_time = if len(&wal) == 0 { 0 } else { mtime_nanos(&wal) };
+    format!("{}:{}:{}:{wal_time}", len(db), mtime_nanos(db), len(&wal))
 }
 
 /// Mirror and ingest this soul's Hermes sessions.
@@ -2108,7 +2100,26 @@ pub fn sync_hermes_in(dbs: &[(PathBuf, bool)], repo: &Path) -> Result<HermesStat
         if manifest.get(&db_key) == Some(&db_stamp) {
             continue;
         }
-        let mine = match hermes_sessions_of(db, *own, repo) {
+        // One read of the database as it stood at one moment: the list of
+        // sessions and the rows of every changed one, held in memory so the
+        // read is over before anything is written.
+        let read = crate::hermes::snapshot(db, |conn| {
+            let mut out = Vec::new();
+            for s in hermes_sessions_split(conn, *own, repo)?.0 {
+                let was = manifest
+                    .get(&s.id)
+                    .and_then(|v| serde_json::from_str::<HermesLoaded>(v).ok())
+                    .filter(|_| mirror.join(format!("{}.jsonl", s.id)).is_file());
+                let rows = if was.as_ref().is_some_and(|w| w.stamp == s.stamp) {
+                    None
+                } else {
+                    Some(crate::hermes::export(conn, &s.id))
+                };
+                out.push((s, was, rows));
+            }
+            Ok(out)
+        });
+        let mine = match read {
             Ok(m) => m,
             Err(e) => {
                 eprintln!(
@@ -2120,16 +2131,21 @@ pub fn sync_hermes_in(dbs: &[(PathBuf, bool)], repo: &Path) -> Result<HermesStat
             }
         };
         let mut all_read = true;
-        for s in &mine {
-            let was = manifest
-                .get(&s.id)
-                .and_then(|v| serde_json::from_str::<HermesLoaded>(v).ok())
-                .filter(|_| mirror.join(format!("{}.jsonl", s.id)).is_file());
-            if was.as_ref().is_some_and(|w| w.stamp == s.stamp) {
-                st.unchanged += 1;
-                st.skipped += 1;
-                continue;
-            }
+        for (s, was, rows) in mine {
+            let rows = match rows {
+                None => {
+                    st.unchanged += 1;
+                    st.skipped += 1;
+                    continue;
+                }
+                Some(Ok(rows)) => rows,
+                Some(Err(e)) => {
+                    eprintln!("[raveld] hermes {}: SKIPPED this pass — {e:#}", s.id);
+                    st.failed.push(format!("{}: {e:#}", s.id));
+                    all_read = false;
+                    continue;
+                }
+            };
             if opened.is_none() {
                 std::fs::create_dir_all(&mirror)
                     .with_context(|| format!("create hermes mirror dir {}", mirror.display()))?;
@@ -2139,7 +2155,7 @@ pub fn sync_hermes_in(dbs: &[(PathBuf, bool)], repo: &Path) -> Result<HermesStat
                 opened = Some((names, store));
             }
             let (names, store) = opened.as_ref().expect("opened above");
-            match sync_hermes_one(db, s, was, &mirror, store, names, &mut st) {
+            match sync_hermes_one(&rows, &s, was, &mirror, store, names, &mut st) {
                 Ok(loaded) => {
                     manifest.insert(s.id.clone(), serde_json::to_string(&loaded)?);
                     changed = true;
@@ -2163,7 +2179,7 @@ pub fn sync_hermes_in(dbs: &[(PathBuf, bool)], repo: &Path) -> Result<HermesStat
 }
 
 fn sync_hermes_one(
-    db: &Path,
+    rows: &[(String, String)],
     s: &crate::hermes::Session,
     was: Option<HermesLoaded>,
     mirror: &Path,
@@ -2172,8 +2188,7 @@ fn sync_hermes_one(
     st: &mut HermesStats,
 ) -> Result<HermesLoaded> {
     let journal = mirror.join(format!("{}.jsonl", s.id));
-    let conn = crate::hermes::open(db)?;
-    let done = crate::hermes::append_journal(&journal, &crate::hermes::export(&conn, &s.id)?)?;
+    let done = crate::hermes::append_journal(&journal, rows)?;
     if done.lines > 0 {
         st.mirrored += 1;
     } else {
@@ -3113,6 +3128,24 @@ mod tests {
         conn
     }
 
+    /// Reading a database can leave an empty write-ahead log beside it, or
+    /// remove one. Neither is a change to the sessions.
+    #[test]
+    fn an_empty_write_ahead_log_does_not_change_the_database_stamp() {
+        let base = std::env::temp_dir().join(format!("ravel-hermes-stamp-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        let db = base.join("state.db");
+        drop(hermes_db(&db, "/some/folder"));
+        let wal = base.join("state.db-wal");
+        fs::remove_file(&wal).ok();
+        let bare = hermes_db_stamp(&db);
+        fs::write(&wal, b"").unwrap();
+        assert_eq!(hermes_db_stamp(&db), bare);
+        fs::write(&wal, b"frames").unwrap();
+        assert_ne!(hermes_db_stamp(&db), bare);
+        fs::remove_dir_all(&base).ok();
+    }
+
     /// In a machine home a session that ran in a subfolder of the soul is the
     /// soul's, one with no folder is nobody's and is named, and a home that is
     /// only a link to a machine home is read as a machine home.
@@ -3132,7 +3165,7 @@ mod tests {
         )
         .unwrap();
 
-        let (mine, no_folder) = hermes_sessions_split(&machine, false, &repo).unwrap();
+        let (mine, no_folder) = hermes_sessions_split(&conn, false, &repo).unwrap();
         assert_eq!(
             mine.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["s1"]
