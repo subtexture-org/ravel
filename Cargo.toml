@@ -46,7 +46,7 @@ toml_edit = "0.22"
 # the store sees them: ontology rewriting now, short addresses at the cutover.
 calamus = { git = "https://github.com/subtexture-org/calamus", tag = "v0.2.0", features = ["turtle"] }
 # Who is asking, and whether they may: the stack's shared crate (tr1pl3x's).
-tessera = { git = "https://github.com/subtexture-org/tessera", tag = "v0.2.0" }
+tessera = { git = "https://github.com/subtexture-org/tessera", tag = "v0.2.1" }
 # The parsed-query type calamus and oxigraph share; oxigraph picks the 0.4.x.
 spargebra = { version = "0.4.6", features = ["sparql-12"] }
 # The spectral-spo extractor: patterns for finding mentions, and the

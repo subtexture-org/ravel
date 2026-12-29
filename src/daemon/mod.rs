@@ -179,11 +179,12 @@ pub struct Daemon {
 /// How long a mode read from the config is trusted before it is read again.
 const AUTH_MODE_HOLDS: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The mode the shared config names. One that cannot be read, or names no
-/// known mode, is held as enforced and said in the log: a broken config must
-/// not open the door.
+/// The mode the shared config names for raveld: `auth_mode` under `[raveld]`
+/// when there is one, else the top-level `auth_mode` every daemon shares. One
+/// that cannot be read, or names no known mode, is held as enforced and said
+/// in the log: a broken config must not open the door.
 fn read_auth_mode() -> tessera::AuthMode {
-    match config::paths().auth_mode() {
+    match config::paths().auth_mode_for("raveld") {
         Ok(mode) => mode,
         Err(e) => {
             log(format!(

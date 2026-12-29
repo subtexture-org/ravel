@@ -528,7 +528,8 @@ config has problems (`config_problems`).
 
 raveld listens on `127.0.0.1` only. Every request passes one check, and how
 strict it is follows `auth_mode` in Subtexture's `config.toml`, read again
-every two seconds. ravel on its own, with no Subtexture config, is
+every two seconds. An `auth_mode` under `[raveld]` there applies to raveld
+alone and wins over the top-level one the whole stack shares. ravel on its own, with no Subtexture config, is
 `permissive`; a Subtexture config that exists and cannot be read, or names
 no known mode, counts as `enforced`:
 
