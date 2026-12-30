@@ -959,6 +959,7 @@ fn agy_conversations_in(root: &Path, repo: &Path) -> Result<(Vec<AgyConversation
     // another conversation started it: it goes wherever the one that began
     // the chain went.
     let typed_here = taken.clone();
+    let indexed = agy_index_starters(root)?;
     let mut unattributed: Vec<String> = Vec::new();
     for entry in std::fs::read_dir(&brain).with_context(|| format!("read {}", brain.display()))? {
         let path = entry?.path();
@@ -974,7 +975,7 @@ fn agy_conversations_in(root: &Path, repo: &Path) -> Result<(Vec<AgyConversation
         let Some(c) = agy_transcript_for(&brain, id) else {
             continue;
         };
-        match agy_first_starter(&brain, &c, &placed) {
+        match agy_first_starter(&brain, &c, &placed, &indexed) {
             Some(first) if typed_here.contains(&first) => {
                 if taken.insert(id.to_string()) {
                     mine.push(c);
@@ -1041,15 +1042,100 @@ fn agy_first_starter(
     brain: &Path,
     c: &AgyConversation,
     placed: &std::collections::HashSet<String>,
+    indexed: &std::collections::HashMap<String, String>,
 ) -> Option<String> {
-    let mut at = agy_started_by(&c.source)?;
+    // The transcript's own first line where it names a starter; otherwise
+    // what Antigravity's index recorded.
+    let starter = |id: &str, source: Option<&Path>| {
+        source
+            .and_then(agy_started_by)
+            .or_else(|| indexed.get(id).cloned())
+    };
+    let mut at = starter(&c.id, Some(&c.source))?;
     for _ in 0..32 {
         if placed.contains(&at) {
             return Some(at);
         }
-        at = agy_started_by(&agy_transcript_for(brain, &at)?.source)?;
+        let t = agy_transcript_for(brain, &at);
+        at = starter(&at, t.as_ref().map(|t| t.source.as_path()))?;
     }
     None
+}
+
+/// Which conversation started each one, as Antigravity's own index
+/// (`conversation_summaries.db`) records it. A conversation started from a
+/// workflow script opens like one a person typed, so its transcript names no
+/// starter and the index holds the only link. Empty when the index, or the
+/// columns, are not there.
+fn agy_index_starters(root: &Path) -> Result<std::collections::HashMap<String, String>> {
+    type Map = std::collections::HashMap<String, String>;
+    type Stamp = [Option<(u64, Option<std::time::SystemTime>)>; 2];
+    static HELD: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, (Stamp, Map)>>,
+    > = std::sync::OnceLock::new();
+    let db = root.join("conversation_summaries.db");
+    if !db.is_file() {
+        return Ok(Map::new());
+    }
+    let of = |p: PathBuf| {
+        std::fs::metadata(p)
+            .ok()
+            .map(|m| (m.len(), m.modified().ok()))
+    };
+    let stamp: Stamp = [
+        of(db.clone()),
+        of(root.join("conversation_summaries.db-wal")),
+    ];
+    let held = HELD.get_or_init(Default::default);
+    if let Some((was, map)) = held.lock().ok().and_then(|h| h.get(&db).cloned()) {
+        if was == stamp {
+            return Ok(map);
+        }
+    }
+    let map = crate::hermes::snapshot(&db, |conn| {
+        let mut cols = Vec::new();
+        {
+            let mut st =
+                conn.prepare("SELECT name FROM pragma_table_info('conversation_summaries')")?;
+            for name in st.query_map([], |r| r.get::<_, String>(0))? {
+                cols.push(name?);
+            }
+        }
+        // The nearest starter first: a parent where one is recorded, else
+        // whoever spawned it.
+        let wanted: Vec<&str> = ["parent_conversation_id", "spawner_conversation_id"]
+            .into_iter()
+            .filter(|c| cols.iter().any(|have| have == c))
+            .collect();
+        let mut map = Map::new();
+        if wanted.is_empty() || !cols.iter().any(|c| c == "conversation_id") {
+            return Ok(map);
+        }
+        let sql = format!(
+            "SELECT conversation_id, {} FROM conversation_summaries",
+            wanted.join(", ")
+        );
+        let mut st = conn.prepare(&sql)?;
+        let mut rows = st.query([])?;
+        while let Some(r) = rows.next()? {
+            let Some(id) = r.get::<_, Option<String>>(0)? else {
+                continue;
+            };
+            for i in 1..=wanted.len() {
+                let by = r.get::<_, Option<String>>(i)?.unwrap_or_default();
+                if !by.is_empty() && by != id {
+                    map.insert(id, by);
+                    break;
+                }
+            }
+        }
+        Ok(map)
+    })
+    .with_context(|| format!("read {}", db.display()))?;
+    if let Ok(mut h) = held.lock() {
+        h.insert(db, (stamp, map.clone()));
+    }
+    Ok(map)
 }
 
 /// Hex sha256 of a file's bytes — the agy shelf's change detector.
@@ -3714,6 +3800,9 @@ mod tests {
         let id = |n: u8| format!("{n:08x}-0000-4000-8000-000000000000");
         let (typed, child, grandchild, theirs, their_child, orphan, lost) =
             (id(1), id(2), id(3), id(4), id(5), id(6), id(7));
+        // Started from a workflow script: opens like a typed conversation,
+        // and only the index says who started it.
+        let (scripted, scripted_child, their_scripted) = (id(8), id(9), id(10));
         let started = |by: &str| {
             format!(
                 "{}\n",
@@ -3730,6 +3819,9 @@ mod tests {
             (&their_child, started(&theirs)),
             (&orphan, person.clone()),
             (&lost, started(&id(99))),
+            (&scripted, person.clone()),
+            (&scripted_child, person.clone()),
+            (&their_scripted, person.clone()),
         ] {
             let logs = root.join("brain").join(c).join(".system_generated/logs");
             fs::create_dir_all(&logs).unwrap();
@@ -3747,16 +3839,58 @@ mod tests {
         )
         .unwrap();
 
+        // With no index the scripted ones have no known starter.
+        let (_, unattributed) = agy_conversations_in(&root, &soul).unwrap();
+        assert_eq!(
+            unattributed,
+            vec![
+                orphan.clone(),
+                lost.clone(),
+                scripted.clone(),
+                scripted_child.clone(),
+                their_scripted.clone()
+            ]
+        );
+        let conn = rusqlite::Connection::open(root.join("conversation_summaries.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (conversation_id text PRIMARY KEY, \
+             parent_conversation_id text NOT NULL DEFAULT '', \
+             spawner_conversation_id text NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        for (c, parent, spawner) in [
+            (&scripted, "", grandchild.as_str()),
+            (&scripted_child, scripted.as_str(), typed.as_str()),
+            (&their_scripted, "", theirs.as_str()),
+            (&orphan, "", ""),
+        ] {
+            conn.execute(
+                "INSERT INTO conversation_summaries VALUES (?1, ?2, ?3)",
+                [c.as_str(), parent, spawner],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
         let (mine, unattributed) = agy_conversations_in(&root, &soul).unwrap();
         let mut got: Vec<_> = mine.iter().map(|c| c.id.clone()).collect();
         got.sort();
-        assert_eq!(got, vec![typed.clone(), child.clone(), grandchild.clone()]);
+        assert_eq!(
+            got,
+            vec![
+                typed.clone(),
+                child.clone(),
+                grandchild.clone(),
+                scripted.clone(),
+                scripted_child.clone()
+            ]
+        );
         assert_eq!(unattributed, vec![orphan.clone(), lost.clone()]);
 
         let (mine, unattributed) = agy_conversations_in(&root, &other).unwrap();
         let mut got: Vec<_> = mine.iter().map(|c| c.id.clone()).collect();
         got.sort();
-        assert_eq!(got, vec![theirs, their_child]);
+        assert_eq!(got, vec![theirs, their_child, their_scripted]);
         assert_eq!(
             unattributed,
             vec![orphan, lost],
