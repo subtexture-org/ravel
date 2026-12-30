@@ -31,7 +31,7 @@
 
 use anyhow::{anyhow, Context, Result};
 use serde_json::Value;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One structured-output call. A trait so tests run without a network.
 pub trait Llm: Sync + Send {
@@ -213,6 +213,27 @@ fn forget_agy_conversation(id: &str) {
         .is_ok_and(|o| o.status.success());
     if !ok {
         eprintln!("ravel: could not delete Antigravity conversation {id} after a writer call");
+    }
+    match crate::sync::agy_store_root() {
+        Ok(root) => {
+            if let Err(e) = forget_agy_folder(&root, id) {
+                eprintln!("ravel: could not delete Antigravity's folder for writer call {id}: {e}");
+            }
+        }
+        Err(e) => eprintln!("ravel: no Antigravity store to tidy after a writer call: {e}"),
+    }
+}
+
+/// Remove the working folder Antigravity keeps for one conversation. `clean`
+/// drops a conversation from the history and can leave this folder, with the
+/// call's whole prompt in it, behind. Nothing to do when it is already gone.
+fn forget_agy_folder(root: &Path, id: &str) -> std::io::Result<()> {
+    if !is_conversation_id(id) {
+        return Ok(());
+    }
+    match std::fs::remove_dir_all(root.join("brain").join(id)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 
@@ -940,7 +961,7 @@ mod tests {
         let e = agy_answer(failed).unwrap_err();
         assert!(is_usage_limit(&e), "{e}");
         assert!(agy_answer("not json").is_err());
-        assert!(is_conversation_id("038c6408-5625-4bb6-9224-24cf9846ef03"));
+        assert!(is_conversation_id("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"));
         for bad in [
             "",
             "-y",
@@ -952,6 +973,29 @@ mod tests {
         ] {
             assert!(!is_conversation_id(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_writer_calls_folder_is_removed_and_no_other() {
+        let root = std::env::temp_dir().join(format!("ravel-writer-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let brain = root.join("brain");
+        let mine = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        let other = "11111111-2222-3333-4444-555555555555";
+        for id in [mine, other] {
+            let logs = brain.join(id).join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            std::fs::write(logs.join("transcript.jsonl"), "{}\n").unwrap();
+        }
+        forget_agy_folder(&root, mine).unwrap();
+        assert!(!brain.join(mine).exists());
+        assert!(brain.join(other).is_dir());
+        // Already gone, and an id that is not one: both leave everything alone.
+        forget_agy_folder(&root, mine).unwrap();
+        forget_agy_folder(&root, "..").unwrap();
+        forget_agy_folder(&root, "").unwrap();
+        assert!(brain.join(other).is_dir());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
