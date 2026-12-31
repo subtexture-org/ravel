@@ -366,10 +366,21 @@ fn mirror_one(path: &Path, to: &Path) -> Result<bool> {
     match std::fs::metadata(to).map(|m| m.len()) {
         Ok(dst_len) if dst_len == src_len => Ok(false),
         Ok(dst_len) if dst_len > src_len => {
-            eprintln!(
-                "[raveld] REFUSING to shrink mirror of {} ({dst_len} → {src_len} bytes): source looks like a stale snapshot; mirror keeps the fuller copy",
-                to.display()
-            );
+            // Said once per file for as long as the process runs: the source
+            // stays shorter for good, and a daemon passes every few seconds.
+            static SAID: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> =
+                std::sync::Mutex::new(None);
+            let first = SAID
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(Default::default)
+                .insert(to.to_path_buf());
+            if first {
+                eprintln!(
+                    "[raveld] REFUSING to shrink mirror of {} ({dst_len} → {src_len} bytes): source looks like a stale snapshot; mirror keeps the fuller copy",
+                    to.display()
+                );
+            }
             Ok(false)
         }
         // The usual case for a live session: the source is the mirror plus
@@ -404,6 +415,12 @@ fn bytes_before(path: &Path, off: u64) -> std::io::Result<Vec<u8>> {
 
 /// Whether two files hold the same last [`LOOK_BACK`] bytes before `off`.
 /// Any failure to read is a no: the caller then copies the whole file.
+/// True when the mirror is longer than its source and begins with what the
+/// source ends with: the source was cut back and the mirror kept the rest.
+fn mirror_holds_more(source: &Path, src_len: u64, mirror: &Path, mirror_len: u64) -> bool {
+    mirror_len > src_len && src_len > 0 && same_bytes_before(source, mirror, src_len)
+}
+
 fn same_bytes_before(a: &Path, b: &Path, off: u64) -> bool {
     match (bytes_before(a, off), bytes_before(b, off)) {
         (Ok(x), Ok(y)) => x == y,
@@ -2857,6 +2874,9 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
     let now = std::time::SystemTime::now();
     let (mut current, mut growing, mut stale, mut missing, mut src_n) =
         (0u32, 0u32, 0u32, 0u32, 0u32);
+    // The source was cut back after it was mirrored, and the mirror still
+    // holds everything the source has plus more. Nothing is owed.
+    let mut fuller = 0u32;
     let mut long_lag: Vec<(String, u64, u64)> = Vec::new(); // (name, days behind, unmirrored bytes)
     if src.is_dir() {
         for path in walk_jsonl(&src) {
@@ -2872,6 +2892,12 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
                 Some(m) => m.modified().ok().map(|t| secs_since(t, now)),
                 None => meta.created().ok().map(|t| secs_since(t, now)),
             };
+            if let (Some(m), Some(mp)) = (mirror_len, &mirror_path) {
+                if mirror_holds_more(&path, meta.len(), mp, m) {
+                    fuller += 1;
+                    continue;
+                }
+            }
             match classify_mirror_file(meta.len(), mirror_len, age, divergence) {
                 MirrorState::Current => current += 1,
                 MirrorState::Growing => growing += 1,
@@ -2890,9 +2916,14 @@ pub fn diagnose(repo: &Path, sessions_src: Option<&Path>) -> Result<Vec<DiagFind
                 MirrorState::Missing => missing += 1,
             }
         }
-        let summary = format!(
+        let mut summary = format!(
             "mirror: {src_n} source session(s) → {current} current, {growing} growing (live, catches up at session end), {stale} stale, {missing} missing"
         );
+        if fuller > 0 {
+            summary.push_str(&format!(
+                ", {fuller} where the mirror holds more than the source does now (kept)"
+            ));
+        }
         if stale > 0 || missing > 0 {
             push(true, format!("{summary} — stale/missing with no live session means raveld has not passed over this soul; is it running? (`ravel`) — or run `ravel sync {}` now", repo.display()));
         } else {
@@ -3354,6 +3385,34 @@ mod tests {
             "line1\nline2\n"
         );
 
+        fs::remove_dir_all(&base).ok();
+    }
+
+    /// A source cut back after it was mirrored is told apart from a mirror
+    /// that fell behind and from one holding different bytes.
+    #[test]
+    fn a_cut_back_source_leaves_a_mirror_that_holds_more() {
+        let base = std::env::temp_dir().join(format!("ravel-holds-more-{}", std::process::id()));
+        fs::remove_dir_all(&base).ok();
+        fs::create_dir_all(&base).unwrap();
+        let (s, m) = (base.join("source.jsonl"), base.join("mirror.jsonl"));
+        fs::write(&s, "{\"n\":1}\n{\"n\":2}\n").unwrap();
+        fs::write(&m, "{\"n\":1}\n{\"n\":2}\n{\"n\":3}\n").unwrap();
+        let (sl, ml) = (
+            fs::metadata(&s).unwrap().len(),
+            fs::metadata(&m).unwrap().len(),
+        );
+        assert!(mirror_holds_more(&s, sl, &m, ml));
+        assert!(
+            !mirror_holds_more(&m, ml, &s, sl),
+            "a shorter mirror holds less"
+        );
+        assert!(!mirror_holds_more(&m, ml, &m, ml), "equal is not more");
+        fs::write(&s, "{\"n\":1}\n{\"n\":9}\n").unwrap();
+        assert!(
+            !mirror_holds_more(&s, sl, &m, ml),
+            "different bytes are not a cut-back"
+        );
         fs::remove_dir_all(&base).ok();
     }
 
